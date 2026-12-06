@@ -363,11 +363,11 @@ fn http_handler_security_and_tool_call() {
     let data: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(data["ok"], true);
     assert_eq!(data["languageSync"], true);
-    assert_eq!(data["version"], "1.3.1");
+    assert_eq!(data["version"], "1.3.2");
     assert_eq!(data["tools"].as_array().unwrap().len(), if cfg!(windows) { 40 } else { 20 });
     // only macOS and Linux say which system they are
     assert_eq!(data.get("os").is_some(), !cfg!(windows));
-    assert!(body.starts_with("{\"ok\": true, \"version\": \"1.3.1\", \"cwd\": "), "{body}");
+    assert!(body.starts_with("{\"ok\": true, \"version\": \"1.3.2\", \"cwd\": "), "{body}");
 
     // a foreign Host (DNS rebinding) sees nothing
     assert_eq!(request(port, b"GET /health HTTP/1.1\r\nHost: evil.example\r\n\r\n").0, 404);

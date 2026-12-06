@@ -11,6 +11,14 @@ gemini.google.com  ──(Gemini がツール命令を出力)──▶  Chrome �
         └──────(結果とスクリーンショットを会話に貼り付けて送信)◀───────┘
 ```
 
+## デモ
+
+![GeminiForge 30 秒デモ](assets/demo-preview.gif)
+
+30 秒ハイライト（[MP4](assets/demo-30s.mp4)） · [2 分間フルデモ・英語（MP4）](https://github.com/Fluxenith/GeminiForge/releases/download/v1.3.2/GeminiForge-demo-full-en.mp4)
+
+Windows 実機での動作映像です。ローカルファイルの編集、PowerShell コマンド実行、UI 自動操作、および手動承認フローを紹介しています。
+
 ## ダウンロード
 
 [Releases](../../releases/latest) から `GeminiForge-<バージョン>-windows-x64.zip`（Windows） をダウンロードし、好きなフォルダーに展開します。ビルド済みのサーバー（`server\geminiforge-server.exe`）が入っているので、ほかにインストールするものはありません。初回実行時に Windows の SmartScreen 警告が出た場合は「詳細情報」→「実行」を選びます。
@@ -111,7 +119,8 @@ gemini.google.com ──(MCP、OAuth 認証)──▶ https://<あなたの PC>.
 
 ### セキュリティ
 
-- 接続にはペアリングコードの入力が必要です。5 回間違えると 10 分間ロックされます。
+- 接続にはペアリングコードの入力が必要です（承認ごとに自動で新しいコードに更新されます）。5 回間違えると 10 分間ロックされます。
+- OAuth リダイレクト URI は既定で Google／Gemini 公式の HTTPS ホストのみ許可されます（必要に応じて `server/mcp_config.json` の `extra_redirect_hosts` で追加できます）。
 - `server/mcp_config.json`（ペアリングコード、シークレット）と `server/mcp_auth.json`（ログイン情報）は他人に渡さないでください。
 - 接続済みのデバイスをすべて無効にするには、サーバーを止め、`server/mcp_auth.json` を削除して、もう一度起動します。ペアリングコードを変えるには、`mcp_config.json` の `pairing_code` の行を削除して再起動します。
 - トンネルを開くと誰でもこの URL に到達できますが、ペアリングコードがなければツールは一切使えません。

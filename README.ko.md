@@ -11,6 +11,14 @@ gemini.google.com  ──(Gemini가 도구 명령 출력)──▶  Chrome 확�
         └──────────(결과와 스크린샷을 채팅에 붙여 넣고 전송)◀───────────┘
 ```
 
+## 데모
+
+![GeminiForge 30초 데모](assets/demo-preview.gif)
+
+30초 요약([MP4](assets/demo-30s.mp4)) · [2분 전체 영문 데모(MP4)](https://github.com/Fluxenith/GeminiForge/releases/download/v1.3.2/GeminiForge-demo-full-en.mp4)
+
+Windows 실제 환경에서 녹화했으며, 로컬 파일 편집, PowerShell 명령 실행, UI 자동화 및 단계별 승인 절차를 보여 줍니다.
+
 ## 다운로드
 
 [Releases](../../releases/latest)에서 `GeminiForge-<버전>-windows-x64.zip`(Windows)을 내려받아 원하는 폴더에 압축을 풉니다. 미리 빌드된 서버(`server\geminiforge-server.exe`)가 들어 있어 따로 설치할 것이 없습니다. 처음 실행할 때 Windows SmartScreen 경고가 나오면 "추가 정보" → "실행"을 누릅니다.
@@ -111,7 +119,8 @@ gemini.google.com ──(MCP, OAuth 인증)──▶ https://<내 PC>.ts.net:100
 
 ### 보안
 
-- 연결하려면 페어링 코드를 입력해야 합니다. 5번 틀리면 10분 동안 잠깁니다.
+- 연결하려면 페어링 코드를 입력해야 하며 승인할 때마다 자동으로 새 코드로 교체됩니다. 5번 틀리면 10분 동안 잠깁니다.
+- OAuth 리디렉션 URI는 기본적으로 Google/Gemini 공식 HTTPS 호스트만 허용합니다(필요 시 `server/mcp_config.json`의 `extra_redirect_hosts`로 추가 가능).
 - `server/mcp_config.json`(페어링 코드, 보안 비밀)과 `server/mcp_auth.json`(로그인 자격 증명)은 다른 사람에게 공유하지 마세요.
 - 연결된 기기를 모두 무효화하려면 서버를 끄고 `server/mcp_auth.json`을 삭제한 뒤 다시 시작합니다. 페어링 코드를 바꾸려면 `mcp_config.json`에서 `pairing_code` 줄을 삭제하고 다시 시작합니다.
 - 터널을 열면 누구나 이 주소에 접속할 수 있지만, 페어링 코드가 없으면 어떤 도구도 쓸 수 없습니다.

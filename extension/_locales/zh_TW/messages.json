@@ -119,6 +119,12 @@
   "sendTimeout": {
     "message": "傳送按鈕無法使用，圖片可能仍在上傳"
   },
+  "sendRetry": {
+    "message": "訊息還留在輸入框，重新按傳送（第 {n}/{max} 次）"
+  },
+  "sendStuck": {
+    "message": "訊息傳送不出去，還留在輸入框，請手動按傳送繼續"
+  },
   "generating": {
     "message": "Gemini 回覆中…"
   },

@@ -42,6 +42,14 @@ pub static MAX_LOG_BYTES: AtomicUsize = AtomicUsize::new(2 * 1024 * 1024);
 const MAX_AUTH_BODY: usize = 1024 * 1024;
 const MAX_CONNECTIONS: usize = 128;
 const MAX_STREAMS: usize = 32;
+const MAX_REDIRECT_URI_LEN: usize = 2048;
+const DEFAULT_REDIRECT_HOSTS: &[&str] = &[
+    "gemini.google.com",
+    "oauth-redirect.googleusercontent.com",
+    "oauth-redirect-sandbox.googleusercontent.com",
+    "oauth-redirect-test.googleusercontent.com",
+    "vertexaisearch.cloud.google.com",
+];
 
 pub const READ_ONLY: &[&str] = &[
     "cd", "list_dir", "read_file", "read_files", "search", "find_files", "screenshot", "wait", "wait_for",
@@ -131,6 +139,19 @@ pub fn url_parts(uri: &str) -> (String, String) {
         None => String::new(),
     };
     (scheme.to_lowercase(), netloc)
+}
+
+/// Lowercased hostname without port; rejects userinfo (`@`) and whitespace.
+fn redirect_host(netloc: &str) -> Option<String> {
+    if netloc.is_empty() || netloc.contains('@') || netloc.chars().any(|c| c.is_whitespace()) {
+        return None;
+    }
+    let host = if let Some(rest) = netloc.strip_prefix('[') {
+        rest.split_once(']')?.0
+    } else {
+        netloc.split_once(':').map(|(h, _)| h).unwrap_or(netloc)
+    };
+    (!host.is_empty()).then(|| host.to_ascii_lowercase())
 }
 
 fn atomic_write(path: &Path, text: &str) -> std::io::Result<()> {
@@ -676,6 +697,26 @@ impl Mcp {
         lock(&self.cfg).insert(key.to_string(), json!(value));
     }
 
+    fn rotate_pairing_code(&self) -> String {
+        let config_file = self.dir.join("mcp_config.json");
+        let mut cfg = lock(&self.cfg);
+        let prev = cfg.get("pairing_code").map(py::py_str).unwrap_or_default();
+        let mut next = crypto::pairing_code();
+        while next == prev {
+            next = crypto::pairing_code();
+        }
+        cfg.insert("pairing_code".to_string(), json!(next));
+        // Update only pairing_code on disk so an ephemeral cloudflared public_url is not persisted.
+        let mut on_disk = std::fs::read_to_string(&config_file)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_else(|| cfg.clone());
+        on_disk.insert("pairing_code".to_string(), json!(next));
+        let _ = atomic_write(&config_file, &py::json_pretty(&Value::Object(on_disk), 2));
+        next
+    }
+
     fn public_url(&self, req: &Request) -> String {
         let url = self.cfg("public_url");
         if !url.is_empty() {
@@ -757,9 +798,29 @@ impl Mcp {
         lock(&self.store).get("clients").and_then(|c| c.get(client_id)).cloned()
     }
 
-    fn redirect_ok(client: &Value, uri: &str) -> bool {
+    fn redirect_uri_allowed(&self, uri: &str) -> bool {
+        if uri.is_empty() || uri.len() > MAX_REDIRECT_URI_LEN || uri.contains('#') || uri.chars().any(|c| c.is_control()) {
+            return false;
+        }
         let (scheme, netloc) = url_parts(uri);
-        if scheme != "https" || netloc.is_empty() {
+        if scheme != "https" {
+            return false;
+        }
+        let Some(host) = redirect_host(&netloc) else {
+            return false;
+        };
+        if DEFAULT_REDIRECT_HOSTS.iter().any(|h| *h == host) {
+            return true;
+        }
+        lock(&self.cfg)
+            .get("extra_redirect_hosts")
+            .and_then(|v| v.as_array())
+            .map(|list| list.iter().filter_map(|v| v.as_str()).any(|h| h.eq_ignore_ascii_case(&host)))
+            .unwrap_or(false)
+    }
+
+    fn redirect_ok(&self, client: &Value, uri: &str) -> bool {
+        if !self.redirect_uri_allowed(uri) {
             return false;
         }
         match client["redirect_uris"].as_array() {
@@ -815,15 +876,15 @@ impl Mcp {
         let Some(raw_uris) = body.get("redirect_uris").and_then(|v| v.as_array()) else {
             return invalid("invalid_redirect_uri");
         };
-        let uris: Vec<String> = raw_uris
-            .iter()
-            .filter_map(|u| u.as_str())
-            .filter(|u| {
-                let (scheme, netloc) = url_parts(u);
-                scheme == "https" && !netloc.is_empty()
-            })
-            .map(|u| u.to_string())
-            .collect();
+        let mut uris = Vec::with_capacity(raw_uris.len());
+        for entry in raw_uris {
+            let Some(u) = entry.as_str().filter(|u| self.redirect_uri_allowed(u)) else {
+                return invalid("invalid_redirect_uri");
+            };
+            if !uris.iter().any(|existing: &String| existing == u) {
+                uris.push(u.to_string());
+            }
+        }
         if uris.is_empty() {
             return invalid("invalid_redirect_uri");
         }
@@ -910,7 +971,15 @@ impl Mcp {
             _ => "Gemini".to_string(),
         };
         let redirect = params.iter().find(|(k, _)| *k == "redirect_uri").map(|(_, v)| v.clone()).unwrap_or_default();
-        let dest = url_parts(&redirect).1;
+        let (scheme, dest) = url_parts(&redirect);
+        let form_action = if !scheme.is_empty() && !dest.is_empty() {
+            format!("'self' {scheme}://{dest}")
+        } else {
+            "'self'".to_string()
+        };
+        let csp = format!(
+            "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action {form_action}"
+        );
         let err = error_key.map(|k| format!("<p class=\"e\">{}</p>", m(k, &[]))).unwrap_or_default();
         let html = format!(
             "<!doctype html><html lang=\"{language}\"><head><meta charset=\"utf-8\">\n\
@@ -937,6 +1006,11 @@ button{{font:inherit;width:100%;padding:10px;border:0;border-radius:10px;backgro
             redirect_to = m("redirectTo", &[("dest", &dest)]),
         );
         Response::html(html)
+            .with("cache-control", "no-store")
+            .with("x-frame-options", "DENY")
+            .with("x-content-type-options", "nosniff")
+            .with("referrer-policy", "no-referrer")
+            .with("content-security-policy", &csp)
     }
 
     fn authorize(&self, req: &Request) -> Response {
@@ -949,7 +1023,7 @@ button{{font:inherit;width:100%;padding:10px;border:0;border-radius:10px;backgro
         let Some(client) = self.get_client(get("client_id")) else {
             return Response::text(400, &msg("unknownClient"));
         };
-        if !Mcp::redirect_ok(&client, get("redirect_uri")) {
+        if !self.redirect_ok(&client, get("redirect_uri")) {
             return Response::text(400, &msg("badRedirect"));
         }
         if get("response_type") != "code" {
@@ -978,6 +1052,7 @@ button{{font:inherit;width:100%;padding:10px;border:0;border-radius:10px;backgro
                 log(&format!("⚠️ {}", lang::t("mcpWrongCode", &[])));
                 return self.page(&params, &client, language, Some("wrongCode"));
             }
+            failed.clear();
         }
         let code = crypto::token_urlsafe(32);
         {
@@ -986,11 +1061,13 @@ button{{font:inherit;width:100%;padding:10px;border:0;border-radius:10px;backgro
             let stored = params.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
             codes.insert(code.clone(), AuthCode { params: stored, exp: now + 300.0 });
         }
+        let next_pin = self.rotate_pairing_code();
         let client_name = match &client["client_name"] {
             Value::Null => "None".to_string(),
             v => py::py_str(v),
         };
         log(&format!("✅ {}", lang::t("mcpLinked", &[("name", &client_name)])));
+        log(&format!("🔑 {}", lang::t("mcpPairCode", &[("code", &next_pin)])));
         let mut q = vec![("code", code), ("iss", self.public_url(req))];
         if !get("state").is_empty() {
             q.push(("state", get("state").to_string()));
@@ -998,7 +1075,15 @@ button{{font:inherit;width:100%;padding:10px;border:0;border-radius:10px;backgro
         let query: Vec<String> = q.iter().map(|(k, v)| format!("{k}={}", quote_plus(v))).collect();
         let redirect = get("redirect_uri");
         let sep = if redirect.contains('?') { "&" } else { "?" };
-        Response { status: 302, headers: vec![("location".to_string(), format!("{redirect}{sep}{}", query.join("&")))], body: Vec::new(), stream: false }
+        Response {
+            status: 302,
+            headers: vec![
+                ("location".to_string(), format!("{redirect}{sep}{}", query.join("&"))),
+                ("cache-control".to_string(), "no-store".to_string()),
+            ],
+            body: Vec::new(),
+            stream: false,
+        }
     }
 
     fn client_auth(&self, req: &Request, form: &HashMap<String, String>) -> Option<Value> {
@@ -1032,7 +1117,8 @@ button{{font:inherit;width:100%;padding:10px;border:0;border-radius:10px;backgro
                     return err(400, "invalid_grant");
                 };
                 let stored = |k: &str| rec.params.get(k).map(|s| s.as_str()).unwrap_or("");
-                if !field("redirect_uri").is_empty() && field("redirect_uri") != stored("redirect_uri") {
+                let expected_redirect = stored("redirect_uri");
+                if expected_redirect.is_empty() || field("redirect_uri") != expected_redirect {
                     return err(400, "invalid_grant");
                 }
                 if !stored("code_challenge").is_empty() {
@@ -1263,8 +1349,12 @@ button{{font:inherit;width:100%;padding:10px;border:0;border-radius:10px;backgro
                 return self.unauthorized(req);
             }
             if req.path != "/mcp" {
-                let host = if req.header("host").is_empty() { format!("127.0.0.1:{}", self.port) } else { req.header("host").to_string() };
-                return Response { status: 307, headers: vec![("location".to_string(), format!("http://{host}/mcp"))], body: Vec::new(), stream: false };
+                return Response {
+                    status: 307,
+                    headers: vec![("location".to_string(), "/mcp".to_string())],
+                    body: Vec::new(),
+                    stream: false,
+                };
             }
             return match req.method.as_str() {
                 "POST" => {

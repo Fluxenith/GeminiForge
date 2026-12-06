@@ -119,6 +119,12 @@
   "sendTimeout": {
     "message": "发送按钮无法使用，图片可能仍在上传"
   },
+  "sendRetry": {
+    "message": "消息还留在输入框，重新点击发送（第 {n}/{max} 次）"
+  },
+  "sendStuck": {
+    "message": "消息发送不出去，还留在输入框，请手动点击发送继续"
+  },
   "generating": {
     "message": "Gemini 回复中…"
   },

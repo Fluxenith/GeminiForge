@@ -119,6 +119,12 @@
   "sendTimeout": {
     "message": "Send is unavailable. The image may still be uploading."
   },
+  "sendRetry": {
+    "message": "The message is still in the message field; pressed Send again ({n}/{max})"
+  },
+  "sendStuck": {
+    "message": "The message was not sent and is still in the message field. Press Send to continue."
+  },
   "generating": {
     "message": "Gemini is responding…"
   },

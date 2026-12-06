@@ -73,15 +73,26 @@ fn register_validation_and_client_eviction() {
     // Non-dict JSON rejected
     assert_eq!(m.handle(&post_json("/register", json!([]))).status, 400);
     assert_eq!(m.handle(&Request::new("POST", "/register").with_body(b"{nope")).text_body(), "{\"error\":\"invalid_client_metadata\"}");
-    // Non-https or missing netloc redirect_uris rejected
-    for bad in [json!({"redirect_uris": ["http://example.com/cb"]}), json!({"redirect_uris": ["https:///cb"]}), json!({"client_name": "x"})] {
+    // Non-https, non-allowlisted, fragment, userinfo, or mixed bad redirect_uris rejected
+    for bad in [
+        json!({"redirect_uris": ["http://gemini.google.com/cb"]}),
+        json!({"redirect_uris": ["https:///cb"]}),
+        json!({"redirect_uris": ["https://evil.example/cb"]}),
+        json!({"redirect_uris": ["https://gemini.google.com/cb#frag"]}),
+        json!({"redirect_uris": ["https://user:pass@gemini.google.com/cb"]}),
+        json!({"redirect_uris": ["https://gemini.google.com/cb", "https://evil.example/cb"]}),
+        json!({"client_name": "x"}),
+    ] {
         let res = m.handle(&post_json("/register", bad));
         assert_eq!((res.status, res.text_body().as_str()), (400, "{\"error\":\"invalid_redirect_uri\"}"));
     }
     let old = mcp::MAX_CLIENTS.swap(2, Ordering::SeqCst);
     let mut cids = Vec::new();
     for i in 0..3 {
-        let res = m.handle(&post_json("/register", json!({"redirect_uris": [format!("https://app{i}.example/cb")], "client_name": format!("App{i}")})));
+        let res = m.handle(&post_json(
+            "/register",
+            json!({"redirect_uris": [format!("https://oauth-redirect.googleusercontent.com/r/app{i}")], "client_name": format!("App{i}")}),
+        ));
         assert_eq!(res.status, 201);
         let body = body_json(&res);
         assert_eq!(body["token_endpoint_auth_method"], "client_secret_post");
@@ -96,11 +107,12 @@ fn register_validation_and_client_eviction() {
     // Give active tokens to both remaining clients -> 4th registration returns 429
     m.issue_tokens(&cids[1]);
     m.issue_tokens(&cids[2]);
-    let res = m.handle(&post_json("/register", json!({"redirect_uris": ["https://app3.example/cb"]})));
+    let res = m.handle(&post_json("/register", json!({"redirect_uris": ["https://oauth-redirect.googleusercontent.com/r/app3"]})));
     mcp::MAX_CLIENTS.store(old, Ordering::SeqCst);
     assert_eq!((res.status, res.text_body().as_str()), (429, "{\"error\":\"too_many_clients\"}"));
     // a public client gets no secret
-    let res = m.handle(&post_json("/register", json!({"redirect_uris": ["https://pub.example/cb"], "token_endpoint_auth_method": "none"})));
+    let res = m.handle(&post_json("/register", json!({"redirect_uris": ["https://vertexaisearch.cloud.google.com/oauth-redirect"], "token_endpoint_auth_method": "none"})));
+    assert_eq!(res.status, 201);
     assert!(body_json(&res).get("client_secret").is_none());
 }
 
@@ -132,6 +144,13 @@ fn authorize_pkce_lockout_and_refresh_rotation() {
     let page = m.handle(&Request::new("GET", &format!("/authorize?{}", query("S256"))));
     assert_eq!(page.status, 200);
     assert_eq!(page.header("content-type"), "text/html; charset=utf-8");
+    assert_eq!(page.header("cache-control"), "no-store");
+    assert_eq!(page.header("x-frame-options"), "DENY");
+    assert_eq!(page.header("x-content-type-options"), "nosniff");
+    assert_eq!(page.header("referrer-policy"), "no-referrer");
+    let csp = page.header("content-security-policy");
+    assert!(csp.contains("frame-ancestors 'none'"), "{csp}");
+    assert!(csp.contains("form-action 'self' https://gemini.google.com"), "{csp}");
     assert!(page.text_body().contains("<input type=\"hidden\" name=\"state\" value=\"st&amp;1\">"));
     assert!(page.text_body().contains("name=\"pairing_code\""));
     assert_eq!(m.handle(&Request::new("GET", "/authorize?response_type=code&client_id=nope&redirect_uri=https://x.example/")).status, 400);
@@ -161,6 +180,15 @@ fn authorize_pkce_lockout_and_refresh_rotation() {
     };
     let res = attempt(" 12345678 ");
     assert_eq!(res.status, 302);
+    assert_eq!(res.header("cache-control"), "no-store");
+    // Pairing code auto-rotates after approval and old code can no longer be reused
+    let rotated_pin = m.cfg("pairing_code");
+    assert_ne!(rotated_pin, "12345678");
+    assert_eq!(rotated_pin.len(), 8);
+    let cfg_disk: Value = serde_json::from_str(&std::fs::read_to_string(tmp.join("mcp_config.json")).unwrap()).unwrap();
+    assert_eq!(cfg_disk["pairing_code"], rotated_pin);
+    assert_eq!(cfg_disk["public_url"], "https://box.ts.net:10000");
+    assert_eq!(attempt("12345678").status, 200);
     let location = res.header("location").to_string();
     assert!(location.starts_with("https://gemini.google.com/cb?code="), "{location}");
     assert!(location.ends_with("&iss=https%3A%2F%2Fbox.ts.net%3A10000&state=st%261"), "{location}");
@@ -193,10 +221,24 @@ fn authorize_pkce_lockout_and_refresh_rotation() {
     assert_eq!(token(&[("grant_type", "refresh_token"), ("client_id", &cid), ("refresh_token", refresh)]).status, 400);
     assert_eq!(token(&[("grant_type", "password"), ("client_id", &cid)]).text_body(), "{\"error\":\"unsupported_grant_type\"}");
 
-    // a wrong verifier is refused
-    let location = attempt("12345678").header("location").to_string();
+    // omitting redirect_uri at /token is refused
+    let pin2 = m.cfg("pairing_code");
+    let location = attempt(&pin2).header("location").to_string();
     let code = location.split("code=").nth(1).unwrap().split('&').next().unwrap().to_string();
-    let res = token(&[("grant_type", "authorization_code"), ("client_id", &cid), ("code", &code), ("code_verifier", "wrong")]);
+    let res = token(&[("grant_type", "authorization_code"), ("client_id", &cid), ("code", &code), ("code_verifier", verifier)]);
+    assert_eq!((res.status, res.text_body().as_str()), (400, "{\"error\":\"invalid_grant\"}"));
+
+    // a wrong verifier is refused (using the newly rotated pairing code)
+    let pin3 = m.cfg("pairing_code");
+    let location = attempt(&pin3).header("location").to_string();
+    let code = location.split("code=").nth(1).unwrap().split('&').next().unwrap().to_string();
+    let res = token(&[
+        ("grant_type", "authorization_code"),
+        ("client_id", &cid),
+        ("code", &code),
+        ("redirect_uri", "https://gemini.google.com/cb"),
+        ("code_verifier", "wrong"),
+    ]);
     assert_eq!(res.text_body(), "{\"error\":\"invalid_grant\",\"error_description\":\"PKCE\"}");
 
     // the store on disk keeps hashes only, in the layout the Python server writes
@@ -220,10 +262,11 @@ fn static_client_uses_its_secret() {
             .with_header("authorization", "Basic Z2VtaW5pZm9yZ2U6dGVzdC1zZWNyZXQ="),
     );
     assert_eq!(basic.status, 200);
-    // any https redirect is fine for the configured client, and it needs no PKCE
-    let page = m.handle(&Request::new("GET", "/authorize?response_type=code&client_id=geminiforge&redirect_uri=https://any.example/x"));
+    // allowlisted https redirect is fine for the configured client (needs no PKCE); arbitrary hosts and http are rejected
+    let page = m.handle(&Request::new("GET", "/authorize?response_type=code&client_id=geminiforge&redirect_uri=https://gemini.google.com/x"));
     assert_eq!(page.status, 200);
-    assert_eq!(m.handle(&Request::new("GET", "/authorize?response_type=code&client_id=geminiforge&redirect_uri=http://any.example/x")).status, 400);
+    assert_eq!(m.handle(&Request::new("GET", "/authorize?response_type=code&client_id=geminiforge&redirect_uri=https://any.example/x")).status, 400);
+    assert_eq!(m.handle(&Request::new("GET", "/authorize?response_type=code&client_id=geminiforge&redirect_uri=http://gemini.google.com/x")).status, 400);
 }
 
 #[test]
@@ -316,7 +359,7 @@ fn protocol_answers() {
     };
     let res = init("2025-06-18");
     assert_eq!(res["result"]["protocolVersion"], "2025-06-18");
-    assert_eq!(res["result"]["serverInfo"], json!({"name": "GeminiForge", "title": "GeminiForge", "version": "1.3.1"}));
+    assert_eq!(res["result"]["serverInfo"], json!({"name": "GeminiForge", "title": "GeminiForge", "version": "1.3.2"}));
     assert_eq!(
         res["result"]["capabilities"],
         json!({"prompts": {"listChanged": false}, "resources": {"listChanged": false, "subscribe": false}, "tools": {"listChanged": false}})
@@ -355,7 +398,7 @@ fn protocol_answers() {
     let stream = m.handle(&with(Request::new("GET", "/mcp")).with_header("accept", "text/event-stream"));
     assert!(stream.stream && stream.status == 200);
     let moved = m.handle(&with(post_json("/mcp/", json!({}))).with_header("host", "h:1"));
-    assert_eq!((moved.status, moved.header("location")), (307, "http://h:1/mcp"));
+    assert_eq!((moved.status, moved.header("location")), (307, "/mcp"));
     // no token, wrong kind of token
     assert_eq!(m.handle(&post_json("/mcp", json!({}))).status, 401);
     let refresh = m.issue_tokens("geminiforge")["refresh_token"].as_str().unwrap().to_string();

@@ -11,6 +11,14 @@ gemini.google.com  ──(Gemini outputs tool commands)──▶  Chrome extensi
         └──────(results and screenshots are pasted back and sent)◀─────┘
 ```
 
+## Demo
+
+![GeminiForge 30-second demo](assets/demo-preview.gif)
+
+30-second overview ([MP4](assets/demo-30s.mp4)) · [Full 2-minute English walkthrough (MP4)](https://github.com/Fluxenith/GeminiForge/releases/download/v1.3.2/GeminiForge-demo-full-en.mp4)
+
+Recorded on Windows with GeminiForge running local file edits, PowerShell commands, UI automation, and step-by-step approval controls.
+
 ## Download
 
 Download `GeminiForge-<version>-windows-x64.zip` (Windows) from [Releases](../../releases/latest) and extract it to any folder. It includes the prebuilt server (`server\geminiforge-server.exe`), so nothing else needs to be installed. If Windows shows a SmartScreen warning the first time, choose "More info" → "Run anyway".
@@ -111,7 +119,8 @@ The approval mode can be changed in `approval` in `server/mcp_config.json`, foll
 
 ### Security
 
-- The pairing code is required to connect; 5 wrong attempts lock it for 10 minutes.
+- The pairing code is required to connect (auto-rotates after each approval); 5 wrong attempts lock it for 10 minutes.
+- OAuth redirect URIs are restricted to official Google/Gemini HTTPS hosts by default (additional hosts can be allowlisted via `extra_redirect_hosts` in `server/mcp_config.json`).
 - Do not share `server/mcp_config.json` (pairing code, secret) or `server/mcp_auth.json` (login credentials) with anyone.
 - To disconnect every connected device: stop the server, delete `server/mcp_auth.json`, and start it again. To change the pairing code: delete the `pairing_code` line in `mcp_config.json` and restart.
 - Once the tunnel is open anyone can reach the URL, but no tool can be used without the pairing code.

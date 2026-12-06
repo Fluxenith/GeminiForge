@@ -11,6 +11,14 @@ gemini.google.com  ──(Gemini 輸出工具指令)──▶  Chrome 外掛  �
         └──────────────(結果和截圖自動貼回對話並送出)◀──────────────────┘
 ```
 
+## 實機展示
+
+![GeminiForge 30 秒實機展示](assets/demo-preview.gif)
+
+30 秒精華版（[MP4](assets/demo-30s.mp4)） · [完整 2 分鐘英文操作展示（MP4）](https://github.com/Fluxenith/GeminiForge/releases/download/v1.3.2/GeminiForge-demo-full-en.mp4)
+
+於 Windows 實機錄製，展示本機檔案讀寫、PowerShell 指令執行、原生介面自動化操作，以及預設人工確認流程。
+
 ## 下載
 
 到 [Releases](../../releases/latest) 下載 `GeminiForge-<版本>-windows-x64.zip`（Windows），解壓縮到任意資料夾。裡面已附建置好的伺服器（`server\geminiforge-server.exe`），不用另外安裝任何東西。第一次執行時如果 Windows 跳出 SmartScreen 警告，按「其他資訊」→「仍要執行」。
@@ -111,7 +119,8 @@ gemini.google.com ──(MCP，OAuth 驗證)──▶ https://<你的電腦>.ts.
 
 ### 安全
 
-- 必須輸入配對碼才能連結；錯 5 次會鎖 10 分鐘。
+- 必須輸入配對碼才能連結（每次核准後會自動輪換新配對碼）；錯 5 次會鎖 10 分鐘。
+- OAuth 重新導向網址預設僅允許官方 Google／Gemini HTTPS 主機（若有需要可在 `server/mcp_config.json` 以 `extra_redirect_hosts` 額外指定）。
 - `server/mcp_config.json`（配對碼、密鑰）和 `server/mcp_auth.json`（登入憑證）不要分享給別人。
 - 想讓所有已連結的裝置失效：關掉伺服器，刪除 `server/mcp_auth.json`，再重新啟動。想換配對碼：刪除 `mcp_config.json` 裡的 `pairing_code` 那一行再重啟。
 - 通道一打開，任何人都連得到這個網址，但沒有配對碼就無法使用任何工具。

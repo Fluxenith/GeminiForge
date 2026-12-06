@@ -221,16 +221,36 @@
     $(".cdk-overlay-backdrop")?.click();
   }
 
+  // Gemini can take a press on Send and leave the message in the editor, as
+  // when it has not finished its own reply yet. Nothing then answers, and the
+  // run would wait for good. So a press counts only once the message has left
+  // the editor or shows in the chat; until then Send is pressed again, and
+  // after a few tries the user is told.
+  const SEND_TRIES = 3;
+  const SEND_CHECK_MS = 5000;
+  const draftText = () => (editor()?.innerText || "").trim();
   async function pressSend(stillCurrent = () => true) {
-    const btn = await waitFor(() => {
-      if (!stillCurrent()) throw new Error(t("cancelSend"));
-      const b = sendButton();
-      return b && !b.disabled && b.getAttribute("aria-disabled") !== "true" ? b : null;
-    }, 30000, 250);
-    if (!btn) throw new Error(t("sendTimeout"));
-    if (!stillCurrent()) throw new Error(t("cancelSend"));
-    live = true;
-    btn.click();
+    let left = () => false;
+    for (let tries = 1; ; tries++) {
+      const btn = await waitFor(() => {
+        if (left()) return "left"; // the press before this one went through late
+        if (!stillCurrent()) throw new Error(t("cancelSend"));
+        const b = sendButton();
+        return b && !isGenerating() && !b.disabled && b.getAttribute("aria-disabled") !== "true" ? b : null;
+      }, 30000, 250);
+      if (btn === "left") return;
+      if (!btn) throw new Error(t("sendTimeout"));
+      const draft = draftText();
+      const queries = $$("user-query").length;
+      // Sending a new chat's first message moves it to its own address, which
+      // can end stillCurrent: that is a message that left too.
+      left = () => !stillCurrent() || draftText() !== draft || $$("user-query").length > queries;
+      if (tries > 1) log("⚠️ " + t("sendRetry", { n: tries, max: SEND_TRIES }));
+      live = true;
+      btn.click();
+      if (await waitFor(left, SEND_CHECK_MS, 200)) return;
+      if (tries >= SEND_TRIES) throw new Error(t("sendStuck"));
+    }
   }
 
   // ------------------------------------------------------------ parsing

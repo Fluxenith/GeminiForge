@@ -309,6 +309,102 @@ test("a reply is stalled only after two minutes of generating with no change", (
   assert.equal(stalled("3|40", true, 999000), false);    // already reported to the user
 });
 
+// pressSend() against a fake Gemini page. `onClick(page, n)` is what the n-th
+// press on Send does to the page.
+function loadSend(onClick, { checkMs = 40 } = {}) {
+  const extract = (pattern) => {
+    const m = contentSrc.match(pattern);
+    assert.ok(m, `Missing match for ${pattern}`);
+    return m[0];
+  };
+  const page = { draft: "[GeminiForge result]", queries: 2, generating: false, clicks: 0, clickedWhileGenerating: 0, logs: [] };
+  const button = {
+    disabled: false,
+    getAttribute: () => null,
+    click() {
+      page.clicks++;
+      if (page.generating) page.clickedWhileGenerating++;
+      onClick(page, page.clicks);
+    },
+  };
+  const ctx = {
+    Date, Promise, Error, setTimeout,
+    document: { hidden: false },
+    editor: () => ({ innerText: page.draft }),
+    sendButton: () => button,
+    isGenerating: () => page.generating,
+    $$: (selector) => (selector === "user-query" ? new Array(page.queries) : []),
+    t: (key) => key,
+    log: (line) => page.logs.push(line),
+  };
+  assert.match(extract(/const SEND_TRIES = .*/), /= 3;/);
+  const pressSend = vm.runInNewContext(`(() => {
+    let live = false;
+    const SEND_TRIES = 3;
+    const SEND_CHECK_MS = ${checkMs};
+    ${extract(/const localSleep = .*/)}
+    ${extract(/async function sleep\(ms\) \{[\s\S]*?\n  \}/)}
+    ${extract(/async function waitFor\(fn[\s\S]*?\n  \}/)}
+    ${extract(/const draftText = .*/)}
+    ${extract(/async function pressSend\(stillCurrent = \(\) => true\) \{[\s\S]*?\n  \}/)}
+    return pressSend;
+  })()`, ctx);
+  return { page, pressSend };
+}
+const sends = (page) => { page.draft = ""; page.queries++; };
+
+test("pressSend presses Send again while the message is still in the editor", async () => {
+  // Gemini takes the message at once.
+  let { page, pressSend } = loadSend(sends);
+  await pressSend();
+  assert.equal(page.clicks, 1);
+  assert.deepStrictEqual(page.logs, []);
+
+  // The first press does nothing: the message is still there, so it is pressed again.
+  ({ page, pressSend } = loadSend((p, n) => { if (n === 2) sends(p); }));
+  await pressSend();
+  assert.equal(page.clicks, 2);
+  assert.equal(page.logs.length, 1);
+  assert.match(page.logs[0], /sendRetry/);
+
+  // No press gets it out: the user is told instead of the run waiting for good.
+  ({ page, pressSend } = loadSend(() => {}));
+  await assert.rejects(pressSend(), /sendStuck/);
+  assert.equal(page.clicks, 3);
+});
+
+test("pressSend does not press twice for a message that left late, or a chat that moved on", async () => {
+  // Gemini took the message and is answering, but the editor empties only
+  // after the check gave up waiting: no second press, which would be on Stop.
+  let { page, pressSend } = loadSend((p) => { p.generating = true; setTimeout(() => sends(p), 300); });
+  await pressSend();
+  assert.equal(page.clicks, 1);
+  assert.equal(page.draft, "");
+  assert.deepStrictEqual(page.logs, []);
+
+  // A new chat's first message moves the chat to its own address.
+  let current = true;
+  ({ page, pressSend } = loadSend(() => { current = false; }));
+  await pressSend(() => current);
+  assert.equal(page.clicks, 1);
+
+  // A chat that changed before the press is still a cancelled send.
+  ({ page, pressSend } = loadSend(sends));
+  await assert.rejects(pressSend(() => false), /cancelSend/);
+  assert.equal(page.clicks, 0);
+});
+
+test("pressSend waits for Gemini to finish its reply before pressing Send", async () => {
+  const { page, pressSend } = loadSend(sends);
+  page.generating = true;
+  setTimeout(() => { page.generating = false; }, 300);
+  const start = Date.now();
+  await pressSend();
+  assert.ok(Date.now() - start >= 250);
+  assert.equal(page.clicks, 1);
+  assert.equal(page.clickedWhileGenerating, 0);
+});
+
 test("hitToolLimit spots Gemini saying it ran out of tool calls for the reply, in every language", () => {
   const extract = (pattern) => {
     const m = contentSrc.match(pattern);
@@ -394,7 +490,7 @@ test("every locale has the same message keys", () => {
   const dir = path.join(root, "extension", "_locales");
   const keysOf = (locale) => Object.keys(JSON.parse(fs.readFileSync(path.join(dir, locale, "messages.json"), "utf8"))).sort();
   const en = keysOf("en");
-  for (const key of ["stalled", "stallNudge", "stallGiveUp"]) assert.ok(en.includes(key), key);
+  for (const key of ["stalled", "stallNudge", "stallGiveUp", "sendRetry", "sendStuck"]) assert.ok(en.includes(key), key);
   for (const locale of fs.readdirSync(dir)) assert.deepStrictEqual(keysOf(locale), en, locale);
 });
 

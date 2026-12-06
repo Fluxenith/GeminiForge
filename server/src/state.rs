@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const VERSION: &str = "1.3.1";
+pub const VERSION: &str = "1.3.2";
 pub const HOST: &str = "127.0.0.1";
 /// The operating system, as Gemini is told about it.
 pub const OS_NAME: &str = if cfg!(windows) {

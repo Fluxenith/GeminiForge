@@ -119,6 +119,12 @@
   "sendTimeout": {
     "message": "送信できません。画像をアップロード中の可能性があります。"
   },
+  "sendRetry": {
+    "message": "メッセージが入力欄に残っているので、もう一度送信を押しました（{n}/{max} 回目）"
+  },
+  "sendStuck": {
+    "message": "メッセージを送信できず、入力欄に残っています。送信を押して続けてください。"
+  },
   "generating": {
     "message": "Gemini が回答中…"
   },
