@@ -15,7 +15,7 @@ gemini.google.com  ──(Gemini がツール命令を出力)──▶  Chrome �
 
 ![GeminiForge 30 秒デモ](assets/demo-preview.gif)
 
-30 秒ハイライト（[MP4](assets/demo-30s.mp4)） · [2 分間フルデモ・英語（MP4）](https://github.com/Fluxenith/GeminiForge/releases/download/v1.3.2/GeminiForge-demo-full-en.mp4)
+30 秒ハイライト（[MP4](assets/demo-30s.mp4)） · [2 分間フルデモ・英語（MP4）](https://github.com/Fluxenith/GeminiForge/releases/download/v1.3.2/GeminiForge-demo-full-en.mp4) · [MCP + Tailscale セットアップ解説（2 分間・英語 MP4）](https://github.com/Fluxenith/GeminiForge/releases/download/v1.3.2/GeminiForge_MCP_Tailscale_Setup_EN.mp4)
 
 Windows 実機での動作映像です。ローカルファイルの編集、PowerShell コマンド実行、UI 自動操作、および手動承認フローを紹介しています。
 
@@ -77,6 +77,8 @@ Gemini で**新しいチャット**を開き、依頼内容を入力して送信
 **Pro または思考モデルがおすすめ**：複数ステップのタスク（コード作成、パソコン操作）では、Pro のほうが Flash よりずっと安定します。
 
 ## 方法 2：@ カスタムアプリ（MCP、おすすめ）
+
+> **動画ガイド**：[MCP + Tailscale Funnel 2 分間セットアップ解説（英語・MP4）](https://github.com/Fluxenith/GeminiForge/releases/download/v1.3.2/GeminiForge_MCP_Tailscale_Setup_EN.mp4)
 
 Gemini 公式のツール連携方法です。Gemini の入力欄に `@GeminiForge` と入力するだけで使えます。Chrome 拡張機能は不要で、Gemini のページが変わっても影響を受けず、同じくウェブ版の利用枠を使います。
 

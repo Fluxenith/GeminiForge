@@ -15,7 +15,7 @@ gemini.google.com  ──(Gemini가 도구 명령 출력)──▶  Chrome 확�
 
 ![GeminiForge 30초 데모](assets/demo-preview.gif)
 
-30초 요약([MP4](assets/demo-30s.mp4)) · [2분 전체 영문 데모(MP4)](https://github.com/Fluxenith/GeminiForge/releases/download/v1.3.2/GeminiForge-demo-full-en.mp4)
+30초 요약([MP4](assets/demo-30s.mp4)) · [2분 전체 영문 데모(MP4)](https://github.com/Fluxenith/GeminiForge/releases/download/v1.3.2/GeminiForge-demo-full-en.mp4) · [MCP + Tailscale 설정 튜토리얼(2분 영문 MP4)](https://github.com/Fluxenith/GeminiForge/releases/download/v1.3.2/GeminiForge_MCP_Tailscale_Setup_EN.mp4)
 
 Windows 실제 환경에서 녹화했으며, 로컬 파일 편집, PowerShell 명령 실행, UI 자동화 및 단계별 승인 절차를 보여 줍니다.
 
@@ -77,6 +77,8 @@ Gemini에서 **새 채팅**을 열고 원하는 작업을 입력해 전송합니
 **Pro 또는 사고 모델을 권장합니다**: 여러 단계로 된 작업(코드 작성, 컴퓨터 조작)에서는 Pro가 Flash보다 훨씬 안정적입니다.
 
 ## 방법 2: @ 맞춤 앱(MCP, 권장)
+
+> **영상 가이드**: [MCP + Tailscale Funnel 2분 설정 튜토리얼(영문, MP4)](https://github.com/Fluxenith/GeminiForge/releases/download/v1.3.2/GeminiForge_MCP_Tailscale_Setup_EN.mp4)
 
 Gemini 공식 도구 연결 방식입니다. Gemini 입력란에 `@GeminiForge`를 입력하면 바로 쓸 수 있습니다. Chrome 확장 프로그램이 필요 없고, Gemini 페이지가 바뀌어도 영향을 받지 않으며, 마찬가지로 웹 버전 사용 한도를 씁니다.
 

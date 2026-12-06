@@ -15,7 +15,7 @@ gemini.google.com  ──(Gemini outputs tool commands)──▶  Chrome extensi
 
 ![GeminiForge 30-second demo](assets/demo-preview.gif)
 
-30-second overview ([MP4](assets/demo-30s.mp4)) · [Full 2-minute English walkthrough (MP4)](https://github.com/Fluxenith/GeminiForge/releases/download/v1.3.2/GeminiForge-demo-full-en.mp4)
+30-second overview ([MP4](assets/demo-30s.mp4)) · [Full 2-minute English walkthrough (MP4)](https://github.com/Fluxenith/GeminiForge/releases/download/v1.3.2/GeminiForge-demo-full-en.mp4) · [MCP + Tailscale setup tutorial (2-min EN MP4)](https://github.com/Fluxenith/GeminiForge/releases/download/v1.3.2/GeminiForge_MCP_Tailscale_Setup_EN.mp4)
 
 Recorded on Windows with GeminiForge running local file edits, PowerShell commands, UI automation, and step-by-step approval controls.
 
@@ -77,6 +77,8 @@ The execution mode in the bottom-right corner only controls the extension's `gf_
 **Use Pro or a thinking model**: for multi-step tasks (writing code, operating the computer) Pro is far more reliable than Flash.
 
 ## Option 2: @ custom app (MCP, recommended)
+
+> **Video walkthrough**: [MCP + Tailscale Funnel 2-minute setup tutorial (EN, MP4)](https://github.com/Fluxenith/GeminiForge/releases/download/v1.3.2/GeminiForge_MCP_Tailscale_Setup_EN.mp4)
 
 This is Gemini's official way to connect tools: type `@GeminiForge` in Gemini's message field. It needs no Chrome extension, does not break when the Gemini page changes, and also uses your web quota.
 

@@ -15,7 +15,7 @@ gemini.google.com  ──(Gemini 输出工具指令)──▶  Chrome 插件  �
 
 ![GeminiForge 30 秒实机演示](assets/demo-preview.gif)
 
-30 秒精华版（[MP4](assets/demo-30s.mp4)） · [完整 2 分钟英文操作演示（MP4）](https://github.com/Fluxenith/GeminiForge/releases/download/v1.3.2/GeminiForge-demo-full-en.mp4)
+30 秒精华版（[MP4](assets/demo-30s.mp4)） · [完整 2 分钟英文操作演示（MP4）](https://github.com/Fluxenith/GeminiForge/releases/download/v1.3.2/GeminiForge-demo-full-en.mp4) · [MCP + Tailscale 安装教程（2 分钟英文 MP4）](https://github.com/Fluxenith/GeminiForge/releases/download/v1.3.2/GeminiForge_MCP_Tailscale_Setup_EN.mp4)
 
 在 Windows 实机录制，展示本地文件读写、PowerShell 命令执行、原生界面自动化操作，以及默认人工确认流程。
 
@@ -77,6 +77,8 @@ Chrome 插件（方式一）、MCP（方式二）以及文件和命令工具在 
 **建议用 Pro 或「思考型」模型**：多步骤的任务（写代码、操作电脑）Pro 比 Flash 稳定很多。
 
 ## 方式二：@ 自定义应用（MCP，推荐）
+
+> **视频教程**：[MCP + Tailscale Funnel 2 分钟安装演示（英文，MP4）](https://github.com/Fluxenith/GeminiForge/releases/download/v1.3.2/GeminiForge_MCP_Tailscale_Setup_EN.mp4)
 
 这是 Gemini 官方的工具连接方式：在 Gemini 输入框输入 `@GeminiForge` 就能用。不需要 Chrome 插件，也不怕 Gemini 改版，同样使用网页版额度。
 
