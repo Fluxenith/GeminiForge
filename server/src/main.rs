@@ -2,6 +2,7 @@
 //!
 //!     geminiforge-server                      the tool server for the Chrome extension (127.0.0.1:18765)
 //!     geminiforge-server mcp                  the MCP entry for Gemini's "@ custom app" (127.0.0.1:18767)
+//!     geminiforge-server mcp --stdio          the same MCP tools over stdin/stdout, for clients that start the server
 //!     geminiforge-server backups [list [N] | restore ID]
 //!     geminiforge-server approve TOOL ARGS SECONDS   the confirmation popup the MCP entry shows
 //!
@@ -72,13 +73,20 @@ fn main() {
         Some("mcp") => {
             dpi_aware();
             init_input();
-            mcp::run();
+            match argv.get(1).map(|s| s.as_str()) {
+                None => mcp::run(),
+                Some("--stdio") => mcp::run_stdio(),
+                Some(other) => {
+                    eprintln!("Unknown option for mcp: {other}\nUse: mcp | mcp --stdio");
+                    std::process::exit(2);
+                }
+            }
         }
         Some("backups") => std::process::exit(backups::cli(&argv[1..])),
         // the popup is left to Windows to scale, so it is the same size on every display
         Some("approve") => std::process::exit(approve::main(&argv[1..])),
         Some(other) => {
-            eprintln!("Unknown command: {other}\nUse no argument for the tool server, or: mcp | backups [list [N] | restore ID]");
+            eprintln!("Unknown command: {other}\nUse no argument for the tool server, or: mcp [--stdio] | backups [list [N] | restore ID]");
             std::process::exit(2);
         }
     }

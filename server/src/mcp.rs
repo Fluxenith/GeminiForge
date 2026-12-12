@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub const DEFAULT_PORT: u16 = 18767;
@@ -60,10 +60,18 @@ const PROTOCOL_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18", "
 const LATEST_PROTOCOL: &str = "2025-11-25";
 const DENIED: &str = "The user denied this action on the computer. Stop; do not use other tools to get around the denial.";
 
+/// Set by `mcp --stdio`, where stdout carries the JSON-RPC messages and notes go to stderr.
+static STDIO: AtomicBool = AtomicBool::new(false);
+
 fn log(msg: &str) {
     let t = ffi::local_time();
-    println!("[{:02}:{:02}:{:02}] {msg}", t.wHour, t.wMinute, t.wSecond);
-    let _ = std::io::stdout().flush();
+    let line = format!("[{:02}:{:02}:{:02}] {msg}", t.wHour, t.wMinute, t.wSecond);
+    if STDIO.load(Ordering::Relaxed) {
+        eprintln!("{line}");
+    } else {
+        println!("{line}");
+        let _ = std::io::stdout().flush();
+    }
 }
 
 fn stamp() -> String {
@@ -1663,6 +1671,56 @@ pub fn serve(mcp: Arc<Mcp>, listener: TcpListener) {
             // the closure (and its counter decrement) never ran
         }
     }
+}
+
+impl Mcp {
+    /// One line of `mcp --stdio`: the answer to write back, or None for a
+    /// notification or a response, which have nothing to answer.
+    pub fn stdio_message(&self, line: &str) -> Option<Value> {
+        let fail = |code: i64, message: String| {
+            obj(vec![("jsonrpc", json!("2.0")), ("id", Value::Null), ("error", obj(vec![("code", json!(code)), ("message", json!(message))]))])
+        };
+        let msg: Value = match serde_json::from_str(line) {
+            Ok(v) => v,
+            Err(e) => return Some(fail(-32700, format!("Parse error: {e}"))),
+        };
+        if !(msg.is_object() && msg["jsonrpc"].as_str() == Some("2.0")) {
+            return Some(fail(-32600, "Invalid Request: each line must be one JSON-RPC 2.0 message".to_string()));
+        }
+        let id = msg.get("id").cloned().unwrap_or(Value::Null);
+        let method = msg["method"].as_str().filter(|_| !id.is_null())?;
+        Some(match self.dispatch(method, &msg["params"]) {
+            Ok(result) => obj(vec![("jsonrpc", json!("2.0")), ("id", id), ("result", result)]),
+            Err(error) => obj(vec![("jsonrpc", json!("2.0")), ("id", id), ("error", error)]),
+        })
+    }
+}
+
+/// Answer JSON-RPC messages, one per line, until the input ends.
+pub fn serve_stdio(mcp: &Mcp, input: impl BufRead, mut output: impl Write) {
+    for line in input.lines() {
+        let Ok(line) = line else { break };
+        // Windows PowerShell puts a byte order mark before what it pipes in
+        let line = line.trim_start_matches('\u{feff}');
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Some(answer) = mcp.stdio_message(line) {
+            if writeln!(output, "{}", py::json_compact(&answer)).and_then(|_| output.flush()).is_err() {
+                break;
+            }
+        }
+    }
+}
+
+/// `geminiforge-server mcp --stdio`: the same tools for an MCP client that
+/// starts the server itself and talks to it over stdin and stdout. There is no
+/// network listener, no tunnel and no OAuth: only the program that started it
+/// can reach it. Approval works as set in mcp_config.json.
+pub fn run_stdio() {
+    STDIO.store(true, Ordering::Relaxed);
+    let mcp = Mcp::with_approver(&default_dir(), DEFAULT_PORT, Box::new(spawn_approval), false);
+    serve_stdio(&mcp, std::io::stdin().lock(), std::io::stdout());
 }
 
 /// `geminiforge-server mcp`: the whole program.

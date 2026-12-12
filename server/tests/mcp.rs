@@ -507,6 +507,47 @@ fn tool_error_survives_as_execution_error_and_denied_action_never_reaches_the_to
 }
 
 #[test]
+fn stdio_answers_one_line_per_request_and_still_asks_before_changes() {
+    let _g = serial();
+    let tmp = TempDir::new("mcp_stdio");
+    let (m, shown) = server(&tmp, 1);
+    let target = tmp.join("denied.txt");
+    let write = json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+        "params": {"name": "write_file", "arguments": {"path": target.to_string_lossy(), "content": "x"}}});
+    let input = [
+        // with the byte order mark Windows PowerShell adds
+        "\u{feff}".to_string() + r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#,
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.to_string(),
+        String::new(),
+        r#"{"jsonrpc":"2.0","id":"two","method":"tools/list"}"#.to_string(),
+        "{nope".to_string(),
+        r#"[{"jsonrpc":"2.0","id":3,"method":"ping"}]"#.to_string(),
+        write.to_string(),
+        r#"{"jsonrpc":"2.0","id":5,"result":{}}"#.to_string(),
+        r#"{"jsonrpc":"2.0","id":6,"method":"ping"}"#.to_string(),
+    ]
+    .join("\n");
+    let mut out = Vec::new();
+    mcp::serve_stdio(&m, input.as_bytes(), &mut out);
+    let text = String::from_utf8(out).unwrap();
+    let lines: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    // nothing for the notification, the blank line or the response
+    assert_eq!(lines.len(), 6, "{text}");
+    assert_eq!((lines[0]["id"].clone(), lines[0]["result"]["protocolVersion"].clone()), (json!(1), json!("2025-06-18")));
+    let names: Vec<&str> = lines[1]["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!((lines[1]["id"].clone(), names), (json!("two"), geminiforge::tools::tool_names()));
+    assert_eq!((lines[2]["id"].clone(), lines[2]["error"]["code"].clone()), (Value::Null, json!(-32700)));
+    assert_eq!(lines[3]["error"]["code"], -32600);
+    // no OAuth here, but a tool that changes something is still asked about first
+    assert_eq!(lines[4]["id"], 4);
+    assert_eq!(lines[4]["result"]["isError"], true);
+    assert!(lines[4]["result"]["content"][0]["text"].as_str().unwrap().contains("The user denied this action"));
+    assert!(!target.exists());
+    assert_eq!(shown.load(Ordering::SeqCst), 1);
+    assert_eq!(lines[5], json!({"jsonrpc": "2.0", "id": 6, "result": {}}));
+}
+
+#[test]
 fn approve_shows_one_popup_at_a_time_and_remembers_a_timed_grant() {
     let _g = serial();
     let tmp = TempDir::new("mcp_approve");
