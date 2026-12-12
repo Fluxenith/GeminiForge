@@ -2,6 +2,8 @@
 
 # GeminiForge
 
+[![Fluxenith/GeminiForge MCP server](https://glama.ai/mcp/servers/Fluxenith/GeminiForge/badges/score.svg)](https://glama.ai/mcp/servers/Fluxenith/GeminiForge)
+
 Lets the Gemini web app (gemini.google.com) operate your computer: read and write files, run commands, write code, see the screen, and control the mouse and keyboard.
 It uses your Gemini web quota, so no API key is needed.
 

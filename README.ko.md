@@ -2,6 +2,8 @@
 
 # GeminiForge
 
+[![Fluxenith/GeminiForge MCP server](https://glama.ai/mcp/servers/Fluxenith/GeminiForge/badges/score.svg)](https://glama.ai/mcp/servers/Fluxenith/GeminiForge)
+
 웹 버전 Gemini(gemini.google.com)가 내 컴퓨터를 조작할 수 있게 해 줍니다. 파일 읽기와 쓰기, 명령 실행, 코드 작성, 화면 확인, 마우스와 키보드 제어가 가능합니다.
 웹 버전 Gemini의 사용 한도를 쓰므로 API 키가 필요 없습니다.
 

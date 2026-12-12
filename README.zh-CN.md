@@ -2,6 +2,8 @@
 
 # GeminiForge
 
+[![Fluxenith/GeminiForge MCP server](https://glama.ai/mcp/servers/Fluxenith/GeminiForge/badges/score.svg)](https://glama.ai/mcp/servers/Fluxenith/GeminiForge)
+
 让网页版 Gemini（gemini.google.com）能操作你的电脑：读写文件、运行命令、写代码、看屏幕并控制鼠标键盘。
 用的是你网页版 Gemini 的额度，不需要 API key。
 
