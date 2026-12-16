@@ -117,7 +117,24 @@
 
   // ------------------------------------------------------------ Gemini page
   const editor = () => $("rich-textarea .ql-editor") || $('div[contenteditable="true"][role="textbox"]');
-  const responses = () => $$("model-response");
+  function chatTurns(selector, name) {
+    const turns = $$(selector + ', [role="region"], section[aria-label], section[aria-labelledby]')
+      .filter((node) => {
+        if (node.matches(selector)) return true;
+        const label = node.getAttribute("aria-label") || (node.getAttribute("aria-labelledby") || "")
+          .split(/\s+/).map((id) => document.getElementById(id)?.textContent || "").join(" ");
+        return name.test(label.trim());
+      });
+    const nested = new Set(turns);
+    return turns.filter((node) => {
+      for (let parent = node.parentElement; parent; parent = parent.parentElement) {
+        if (nested.has(parent)) return false;
+      }
+      return true;
+    });
+  }
+  const responses = () => chatTurns("model-response, message-content, .model-response-text", /^Gemini(?:\s*\((?:tura|turn)\s+\d+\))?$/i);
+  const queries = () => chatTurns("user-query, .query-text", /^(?:Ty|You)(?:\s*\((?:tura|turn)\s+\d+\))?$/i);
   const stopButton = () =>
     $$("button").find((b) => /停止|中止|중지|중단|stop/i.test(b.getAttribute("aria-label") || "") && b.offsetParent !== null);
   const isGenerating = () => !!stopButton();
@@ -241,10 +258,10 @@
       if (btn === "left") return;
       if (!btn) throw new Error(t("sendTimeout"));
       const draft = draftText();
-      const queries = $$("user-query").length;
+      const queryCount = queries().length;
       // Sending a new chat's first message moves it to its own address, which
       // can end stillCurrent: that is a message that left too.
-      left = () => !stillCurrent() || draftText() !== draft || $$("user-query").length > queries;
+      left = () => !stillCurrent() || draftText() !== draft || queries().length > queryCount;
       if (tries > 1) log("⚠️ " + t("sendRetry", { n: tries, max: SEND_TRIES }));
       live = true;
       btn.click();
@@ -340,13 +357,13 @@
     const body = $("message-content", resp) || resp;
     const calls = [];
     for (const code of $$("code", body)) {
-      const t = code.innerText;
+      const t = code.innerText || code.textContent || "";
       if (!t.includes("gf_tool")) continue;
       const whole = tryParse(t.trim());
       if (whole !== undefined) calls.push(...normalize(whole));
       else scanObjects(t, bad).forEach((o) => calls.push(...normalize(o)));
     }
-    if (!calls.length && !bad.length) scanObjects(body.innerText, bad).forEach((o) => calls.push(...normalize(o)));
+    if (!calls.length && !bad.length) scanObjects(body.innerText || body.textContent || "", bad).forEach((o) => calls.push(...normalize(o)));
     return calls; // repeats are kept on purpose (e.g. pressing the same key twice)
   }
 
@@ -436,7 +453,7 @@
   const MAX_BLANK_RETRIES = 2;
   let blankRetries = 0;
   function sentByUs() {
-    const q = $$("user-query").at(-1);
+    const q = queries().at(-1);
     const text = q ? queryText(q) : "";
     return state.steps > 0 || autoContinues > 0 || blankRetries > 0 || /^\[GeminiForge/.test(text) || hasPrompt(text);
   }
@@ -558,7 +575,7 @@
   // A user who asks about the limit gets an answer that names it; that answer
   // is not a stop to carry on from.
   function askedAboutLimit() {
-    const q = $$("user-query").at(-1);
+    const q = queries().at(-1);
     const text = q ? queryText(q) : "";
     return !/^\[GeminiForge/.test(text) && hitToolLimit(text);
   }
@@ -681,7 +698,7 @@
   function shouldInject() {
     if (bypassSend || !state.enabled || !state.autoPrompt) return false;
     if (location.pathname.includes("/gem/")) return false; // a Gem carries its own instructions
-    if ($$("user-query").length || responses().length) return false; // not a new chat
+    if (queries().length || responses().length) return false; // not a new chat
     const ed = editor();
     if (taskStarter(ed)) return false;
     const text = ed ? ed.innerText : "";
@@ -717,7 +734,7 @@
   }
   document.addEventListener("keydown", (e) => {
     if (e.key !== "Enter" || e.shiftKey || e.isComposing || e.keyCode === 229) return;
-    if (!e.target.closest || !e.target.closest("rich-textarea")) return;
+    if (!editor()?.contains(e.target)) return;
     if (shouldInject()) holdSend(e);
     else if (editor()?.innerText.trim()) live = true;
   }, true);
