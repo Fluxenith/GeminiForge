@@ -118,8 +118,17 @@
   // ------------------------------------------------------------ Gemini page
   const editor = () => $("rich-textarea .ql-editor") || $('div[contenteditable="true"][role="textbox"]');
   const responses = () => $$("model-response");
-  const stopButton = () =>
-    $$("button").find((b) => /停止|中止|중지|중단|stop/i.test(b.getAttribute("aria-label") || "") && b.offsetParent !== null);
+  const composerButtons = () => {
+    const composer = editor()?.closest("input-area-v2, input-area, input-container, message-composer, form");
+    return composer ? $$("button", composer) : $$("input-area-v2 button, input-area button, input-container button");
+  };
+  const visibleButton = (button) => button.getClientRects().length > 0 && !button.closest('[hidden], [aria-hidden="true"]');
+  const buttonHasLabel = (button, pattern) => ["aria-label", "title", "data-tooltip", "mattooltip"]
+    .some((attr) => pattern.test((button.getAttribute(attr) || "").trim()));
+  const buttonEnabled = (button) => !button.disabled && button.getAttribute("aria-disabled") !== "true";
+  const stopButton = () => composerButtons().find((button) => visibleButton(button) && buttonEnabled(button) &&
+    (button.matches('button.stop-button, button[data-test-id="stop-button"]') ||
+      buttonHasLabel(button, /^(?:stop|zatrzymaj)(?:\s+(?:response|generating(?: response)?|generation|generowanie(?: odpowiedzi)?|odpowiadanie|odpowiedź))?(?:\s*\([^)]*\))?$|停止|中止|중지|중단/i)));
   const isGenerating = () => !!stopButton();
 
   // gemini.google.com/usage lists each limit as an <li> holding a bold title,
@@ -154,8 +163,12 @@
   }
 
   function sendButton() {
-    return $("button.send-button") || $('button[aria-label*="Send message"]') ||
-      $$("input-area-v2 button, input-container button").find((b) => /send|傳送|发送|送信|보내기|전송/i.test(b.getAttribute("aria-label") || ""));
+    const label = /^(?:send(?: message| prompt)?|wyślij(?: wiadomość| prompt)?)\s*(?:\([^)]*\))?$|傳送|发送|送信|보내기|전송/i;
+    const selector = 'button.send-button, button[data-test-id="send-button"], button[data-testid="send-button"]';
+    const local = composerButtons().filter((button) => button.matches(selector) || buttonHasLabel(button, label));
+    const fallback = $$(selector + ', button[aria-label="Send message"], button[aria-label="Wyślij wiadomość"]');
+    const visible = [...local, ...fallback].filter(visibleButton);
+    return visible.find(buttonEnabled) || visible[0];
   }
   function uploadMenuButton() {
     return $$("input-area-v2 button, input-container button").find((b) => /upload|add file|上傳|上传|アップロード|업로드/i.test(b.getAttribute("aria-label") || ""));
@@ -236,10 +249,15 @@
         if (left()) return "left"; // the press before this one went through late
         if (!stillCurrent()) throw new Error(t("cancelSend"));
         const b = sendButton();
-        return b && !isGenerating() && !b.disabled && b.getAttribute("aria-disabled") !== "true" ? b : null;
+        return b && !isGenerating() && buttonEnabled(b) ? b : null;
       }, 30000, 250);
       if (btn === "left") return;
-      if (!btn) throw new Error(t("sendTimeout"));
+      if (!btn) {
+        const send = sendButton();
+        if (!send) throw new Error("Send button not found. The result is still in the message field.");
+        if (isGenerating()) throw new Error("Gemini still shows generation in progress. The result is still in the message field.");
+        throw new Error("Gemini disabled Send. The result is still in the message field.");
+      }
       const draft = draftText();
       const queries = $$("user-query").length;
       // Sending a new chat's first message moves it to its own address, which
