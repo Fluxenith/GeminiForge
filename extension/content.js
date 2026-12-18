@@ -122,13 +122,38 @@
   }
 
   // ------------------------------------------------------------ Gemini page
-  const editor = () => $("rich-textarea .ql-editor") || $('div[contenteditable="true"][role="textbox"]');
-  const responses = () => $$("model-response");
+  // Gemini's page comes in two builds, and an account may get either. The
+  // older one is made of Angular elements: <user-query>, <model-response>,
+  // <message-content>, a Quill editor in <rich-textarea>. The newer one
+  // (seen from December 2026) has plain <section>s marked with data-test-id,
+  // a Lexical editor, and class names that change with every build, so only
+  // its data-test-id, data-testid, role and aria attributes are relied on.
+  // Every selector below names both.
+  const QUERY = 'user-query, section[data-test-id="user-query"]';
+  const RESPONSE = 'model-response, section[data-test-id="model-response"]';
+  // A reply's own content, without its buttons or (in the newer page) its thinking.
+  const BODY = 'message-content, [data-model-response-turn-id]';
+  // Outermost matches only, should one page ever hold both marks one in the other.
+  const outer = (sel) => $$(sel).filter((n) => !n.parentElement?.closest(sel));
+  const queries = () => outer(QUERY);
+  const isQuery = (node) => node.matches(QUERY);
+  const editor = () => $("rich-textarea .ql-editor") || $('[data-test-id="prompt-input"][contenteditable="true"]') || $('div[contenteditable="true"][role="textbox"]');
+  // The row of buttons around the editor: the older page's input area, or the form the newer page's editor is in.
+  const composerButtons = () => [...new Set([...$$("input-area-v2 button, input-container button"), ...$$("button", editor()?.closest("form") || document.createElement("form"))])];
+  // Whether a message, being written or sent, mentions the GeminiForge MCP app:
+  // typed as "@GeminiForge", or picked from the @ menu, which leaves a chip
+  // that shows only the app's name, with no "@".
+  const mentionsApp = (node, text) =>
+    /@GeminiForge\b/i.test(text) ||
+    (!!node && $$("[data-at-mention-chip], [data-mention-tool-name]", node).some((c) => /^\s*@?GeminiForge\s*$/i.test(c.textContent)));
+  const responses = () => outer(RESPONSE);
   const stopButton = () =>
     $$("button").find((b) => /停止|中止|중지|중단|stop/i.test(b.getAttribute("aria-label") || "") && b.offsetParent !== null) ||
-    $$(".send-button.stop button").find((b) => b.offsetParent !== null);
+    $$('.send-button.stop button, button[data-test-id="stop-button"]').find((b) => b.offsetParent !== null);
   // Gemini does not always show its Stop button while it writes a reply, but
-  // the reply says so of itself (aria-busy) from its first moment to its last.
+  // the reply says so of itself from its first moment to its last: aria-busy
+  // on its content, and in the newer page also data-turn-status on the reply
+  // itself ("pending", then "streaming", then "settled").
   // That is not taken on trust for good, in case it is ever left set: not for
   // a reply that was stopped, and not once the reply has shown no change for
   // BUSY_TRUST_MS. A hidden tab (another tab in front, or the window minimised
@@ -138,7 +163,9 @@
   const BUSY_TRUST_MS = 300000;
   const BUSY_HIDDEN_MS = 10000;
   const halted = new WeakSet();
-  const selfBusy = (resp) => !!resp && !halted.has(resp) && !!$('message-content [aria-busy="true"], .markdown[aria-busy="true"]', resp);
+  const BUSY = 'message-content [aria-busy="true"], .markdown[aria-busy="true"], [data-model-response-turn-id] [aria-busy="true"]';
+  const turnBusy = (resp) => /^(?:pending|streaming)$/.test(resp.getAttribute?.("data-turn-status") || "");
+  const selfBusy = (resp) => !!resp && !halted.has(resp) && (!!$(BUSY, resp) || turnBusy(resp));
   const busyTrust = () => (document.hidden ? BUSY_HIDDEN_MS : BUSY_TRUST_MS);
   const isGenerating = () => !!stopButton() || (selfBusy(responses().at(-1)) && Date.now() - replyMark.at < busyTrust());
 
@@ -174,12 +201,14 @@
   }
 
   function sendButton() {
-    return $("button.send-button") || $(".send-button.submit button") || $('button[aria-label*="Send message"]') ||
-      $$("input-area-v2 button, input-container button").find((b) => /send|傳送|发送|送信|보내기|전송/i.test(b.getAttribute("aria-label") || ""));
+    return $("button.send-button") || $(".send-button.submit button") || $('button[data-test-id="send-button"]') || $('button[aria-label*="Send message"]') ||
+      composerButtons().find((b) => /send|傳送|发送|送信|보내기|전송/i.test(b.getAttribute("aria-label") || ""));
   }
   function uploadMenuButton() {
-    return $$("input-area-v2 button, input-container button").find((b) => /upload|add file|上傳|上传|アップロード|업로드/i.test(b.getAttribute("aria-label") || ""));
+    return composerButtons().find((b) => /upload|add file|上傳|上传|アップロード|업로드/i.test(b.getAttribute("aria-label") || ""));
   }
+  // A picture waiting in the editor to go with the message.
+  const ATTACHMENT = 'uploader-file-preview, [data-test-id="attachment-tile"]';
 
   function caretAt(ed, atStart) {
     ed.focus();
@@ -192,10 +221,11 @@
   }
   // execCommand("insertText") lays the page out again for every line it
   // inserts: a 300-line tool result froze the tab for four seconds. page.js,
-  // in the page's own world, puts the text in through Quill in one step and
-  // cancels this event once it is in. (A simulated paste is no substitute:
-  // Gemini takes it later and turns "1. " and "- " lines into lists.)
-  // Otherwise the text is typed in as before.
+  // in the page's own world, puts the text in through Quill (the older page)
+  // or Lexical (the newer one, which takes only the first line of a typed-in
+  // text) in one step, and cancels this event once it is in. (A simulated
+  // paste is no substitute: Gemini takes it later and turns "1. " and "- "
+  // lines into lists.) Otherwise the text is typed in as before.
   function insertText(text, atStart = false) {
     const ed = editor();
     if (!ed) throw new Error(t("noEditor"));
@@ -213,7 +243,7 @@
     for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
     const file = new File([bytes], `screenshot_${Date.now()}.jpg`, { type: "image/jpeg" });
 
-    const before = $$("uploader-file-preview").length;
+    const before = $$(ATTACHMENT).length;
     const btn = uploadMenuButton();
     if (!btn) throw new Error(t("noUpload"));
     btn.click();
@@ -228,7 +258,7 @@
       throw new UploadConsentError(t("consent"));
     }
     closeOverlays();
-    const ok = await waitFor(() => $$("uploader-file-preview").length > before, 10000);
+    const ok = await waitFor(() => $$(ATTACHMENT).length > before, 10000);
     if (!ok) throw new Error(t("missingImage"));
     // Let the upload finish: no spinner on the preview and Send ready. When
     // the page shows neither, the wait is as long as it always was.
@@ -238,13 +268,13 @@
   const UPLOAD_MIN_MS = 300;
   const UPLOAD_MAX_MS = 1200;
   function uploaded() {
-    if ($$("uploader-file-preview").some((p) => $('mat-progress-spinner, mat-spinner, [role="progressbar"]', p))) return false;
+    if ($$(ATTACHMENT).some((p) => $('mat-progress-spinner, mat-spinner, [role="progressbar"]', p))) return false;
     const b = sendButton();
     return !!b && !b.disabled && b.getAttribute("aria-disabled") !== "true";
   }
 
   function consentDialogOpen() {
-    return $$("mat-dialog-container, .cdk-overlay-pane").some((d) => d.offsetParent !== null && /同意|동의|agree/i.test(d.innerText) && /上傳|上传|アップロード|업로드|upload/i.test(d.innerText));
+    return $$('mat-dialog-container, .cdk-overlay-pane, [role="dialog"], [role="alertdialog"]').some((d) => d.offsetParent !== null && /同意|동의|agree/i.test(d.innerText) && /上傳|上传|アップロード|업로드|upload/i.test(d.innerText));
   }
   function closeOverlays() {
     document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", keyCode: 27, bubbles: true }));
@@ -266,9 +296,12 @@
   }
   const writing = () => isGenerating() || Date.now() - replyMark.at < QUIET_MS;
 
+  // The newer page's Lexical editor takes no "delete" typed in: page.js empties
+  // it, and cancels this event once it has.
   function clearEditor() {
     const ed = editor();
     if (!ed) return;
+    if (!ed.dispatchEvent(new CustomEvent("geminiforge-clear", { bubbles: true, cancelable: true }))) return;
     ed.focus();
     const range = document.createRange();
     range.selectNodeContents(ed);
@@ -316,10 +349,10 @@
       if (btn === "timeout") throw new Error(t("sendTimeout"));
       await keepModel();
       const draft = draftText();
-      const queries = $$("user-query").length;
+      const sent = queries().length;
       // Sending a new chat's first message moves it to its own address, which
       // can end stillCurrent: that is a message that left too.
-      left = () => !stillCurrent() || draftText() !== draft || $$("user-query").length > queries;
+      left = () => !stillCurrent() || draftText() !== draft || queries().length > sent;
       tries++;
       if (tries > 1 && !told) log("⚠️ " + t("sendRetry", { n: tries, max: SEND_TRIES }));
       live = true;
@@ -418,8 +451,21 @@
       return { tool: o.gf_tool.trim(), args };
     });
   }
+  // The newer page shows a JSON code block as a tree, and its text is nowhere
+  // in the page until the block's other tab ("Code") is picked. So a block in
+  // a reply that has a gf_tool in it, and an empty code pane, is put on that
+  // tab; true when one was, and the reply is read at the next tick.
+  function showCode(resp) {
+    let pressed = false;
+    for (const view of $$('[data-testid="json-yaml-tree-view"]', resp)) {
+      if (!view.textContent.includes("gf_tool") || ($('code[data-testid="code-content"]', view)?.textContent || "").trim()) continue;
+      const tab = $$('[data-testid="code-block-header-mode-toggle"] [role="tab"]', view).find((b) => b.getAttribute("aria-selected") !== "true");
+      if (tab) { tab.click(); pressed = true; }
+    }
+    return pressed;
+  }
   function extractCalls(resp, bad = []) {
-    const body = $("message-content", resp) || resp;
+    const body = $(BODY, resp) || resp;
     const calls = [];
     for (const code of $$("code", body)) {
       const t = written(code);
@@ -510,16 +556,19 @@
   };
   // All that is written into a reply, shown or not: it changes only when
   // Gemini writes more, not when the user comes back and the rest is shown.
-  const markupText = (resp) => ($("message-content", resp) || resp).textContent || "";
-  // A reply's own content. Every reply also holds a hidden "Gemini said" label
-  // for screen readers, which is no answer.
+  const markupText = (resp) => ($(BODY, resp) || resp).textContent || "";
+  // A reply's own content. Every reply in the older page also holds a hidden
+  // "Gemini said" label for screen readers, and in the newer page a row of
+  // buttons whose icons are words ("thumb_up", "content_copy"): neither is an answer.
   function replyText(resp) {
-    const body = $("message-content", resp);
+    const body = $(BODY, resp);
     return body ? written(body).trim() : withoutLabels(resp);
   }
   function withoutLabels(resp) {
     let text = resp.innerText || "";
-    for (const label of $$(".cdk-visually-hidden", resp)) text = text.replace((label.textContent || "").trim(), "");
+    for (const label of $$('.cdk-visually-hidden, [data-testid="chat-response-action-bar"]', resp)) {
+      for (const words of [label.innerText, label.textContent]) text = text.replace((words || "").trim(), "");
+    }
     return text.trim();
   }
   // Nothing to see at all: no answer, no card or button of its own (such as a
@@ -533,7 +582,7 @@
   const MAX_BLANK_RETRIES = 2;
   let blankRetries = 0;
   function sentByUs() {
-    const q = $$("user-query").at(-1);
+    const q = queries().at(-1);
     const text = q ? queryText(q) : "";
     return state.steps > 0 || autoContinues > 0 || blankRetries > 0 || isOurMsg(text) || hasPrompt(text);
   }
@@ -576,7 +625,10 @@
   let appRedirects = 0;
   function appConsent(resp) {
     if (!resp) return null;
-    const turn = resp.closest?.(".conversation-container") || resp;
+    // The reply and the message it answers: one .conversation-container in the
+    // older page, one plain <div> holding both in the newer.
+    const pair = resp.parentElement;
+    const turn = resp.closest?.(".conversation-container") || (pair?.querySelector?.(QUERY) ? pair : resp);
     if (!/GeminiForge/i.test(turn.innerText || turn.textContent || "")) return null;
     const label = (b) => (b.innerText || b.textContent || "").trim();
     const buttons = $$("button", turn).filter((b) => b.offsetParent !== null);
@@ -584,11 +636,11 @@
     return no && buttons.some((b) => APP_ALLOW.test(label(b))) ? no : null;
   }
   // A chat whose first or latest message @-mentions the app is meant to use it.
-  const appChat = () => { const qs = $$("user-query"); return [qs[0], qs.at(-1)].some((q) => q && /@GeminiForge\b/i.test(queryText(q))); };
+  const appChat = () => { const qs = queries(); return [qs[0], qs.at(-1)].some((q) => q && mentionsApp(q, queryText(q))); };
   // A chat with the tool instructions or a GeminiForge message in it works
   // through gf_tool blocks, so the card is turned down there even when it
   // answers the user's own message ("OK, go on") rather than a tool result.
-  const toolChat = () => $$("user-query").some((q) => { const text = queryText(q); return hasPrompt(text) || isToolMsg(text); });
+  const toolChat = () => queries().some((q) => { const text = queryText(q); return hasPrompt(text) || isToolMsg(text); });
   function onAppConsent(no) {
     if (appRedirects < MAX_APP_REDIRECTS) return exclusive(() => backToJson(no));
     appRedirects = 0;
@@ -600,7 +652,7 @@
   }
   const APP_WAIT_MS = 4000;
   const APP_BUSY_MS = 15000;
-  const bodyText = (resp) => { const body = $("message-content", resp); return body ? written(body).trim() : ""; };
+  const bodyText = (resp) => { const body = $(BODY, resp); return body ? written(body).trim() : ""; };
   async function backToJson(no) {
     const chatUrl = location.href;
     const last = responses().at(-1);
@@ -663,7 +715,10 @@
     if (!b) return null;
     const name = tidy($(".picker-primary-text", b)?.textContent);
     if (name) return { name, level: tidy($(".picker-secondary-text", b)?.textContent) };
-    const all = tidy(b.innerText || b.textContent);
+    // The newer page's picker has the name alone, beside an arrow icon whose
+    // name ("keyboard_arrow_down") is its text: icons are left out.
+    const all = tidy($$("*", b).filter((e) => !e.children.length && !e.closest('[aria-hidden="true"], mat-icon')).map((e) => e.textContent).join(" ")) ||
+      tidy(b.innerText || b.textContent);
     return all ? { name: all, level: "" } : null;
   }
   const modelName = (m) => (m.level ? m.name + " " + m.level : m.name);
@@ -679,7 +734,7 @@
   let model = newModel();
   for (const type of ["click", "keydown"]) {
     document.addEventListener(type, (e) => {
-      if (e.isTrusted && e.target.closest?.('bard-mode-switcher, [data-test-id="gem-mode-menu"], [role="menuitemradio"]')) model.touched = Date.now();
+      if (e.isTrusted && e.target.closest?.('bard-mode-switcher, [data-test-id="bard-mode-menu-button"], [data-test-id="gem-mode-menu"], [role="menuitemradio"]')) model.touched = Date.now();
     }, true);
   }
   // The model the user last chose by hand, for each account (accounts do not
@@ -694,7 +749,7 @@
     if (state.newChatModel) log("📌 " + t("modelRemembered", { model: modelName(m) }));
   }
   // A chat with nothing in it yet, at the address new chats have. A Gem's is left as its maker set it.
-  const freshChat = () => /\/app\/?$/.test(location.pathname) && !$$("user-query").length && !responses().length;
+  const freshChat = () => /\/app\/?$/.test(location.pathname) && !queries().length && !responses().length;
   function watchModel() {
     if (model.switching) return;
     const now = state.enabled ? pickedModel() : null;
@@ -916,6 +971,7 @@
     if (stalled(progress, state.steps > 0 && !!stopButton(), Date.now())) return exclusive(recoverStall);
     if (model.lost && !isGenerating() && Date.now() >= model.retryAt) return exclusive(restoreModel);
     if (!last || seen.has(last)) return;
+    if (showCode(last)) return;
 
     const text = replyText(last);
     const rec = track.get(last) || { text: "", stable: 0, blank: false, ended: null };
@@ -991,7 +1047,7 @@
   // A user who asks about the limit gets an answer that names it; that answer
   // is not a stop to carry on from.
   function askedAboutLimit() {
-    const q = $$("user-query").at(-1);
+    const q = queries().at(-1);
     const text = q ? queryText(q) : "";
     return !isOurMsg(text) && hitToolLimit(text);
   }
@@ -1129,18 +1185,19 @@
 
   let bypassSend = false;
   // Gemini's native Tasks starter shares /app and the chat editor. A task is
-  // left alone unless the user turned on taskPrompt.
+  // left alone unless the user turned on taskPrompt. Its editor says so in its
+  // placeholder: data-placeholder in the older page, aria-placeholder in the newer.
   const taskStarter = (ed) => /^(說明要執行的任務|说明要执行的任务|(?:実行する)?タスクを(?:説明|入力)|(?:수행할 )?작업을 (?:설명|입력)|describe (?:a |the |your )?task\b)/i.test(
-    ed?.getAttribute("data-placeholder")?.trim() || "");
+    (ed?.getAttribute("data-placeholder") || ed?.getAttribute("aria-placeholder"))?.trim() || "");
   function shouldInject() {
     if (bypassSend || !state.enabled || !state.autoPrompt) return false;
     if (location.pathname.includes("/gem/")) return false; // a Gem carries its own instructions
-    if ($$("user-query").length || responses().length) return false; // not a new chat
+    if (queries().length || responses().length) return false; // not a new chat
     const ed = editor();
     if (taskStarter(ed) && !state.taskPrompt) return false;
     const text = ed ? ed.innerText : "";
     // A message that @-mentions the GeminiForge MCP app already has real tools.
-    if (/@GeminiForge\b/i.test(text)) return false;
+    if (mentionsApp(ed, text)) return false;
     return text.trim().length > 0 && !hasPrompt(text);
   }
   async function injectAndSend() {
@@ -1171,7 +1228,7 @@
   }
   document.addEventListener("keydown", (e) => {
     if (e.key !== "Enter" || e.shiftKey || e.isComposing || e.keyCode === 229) return;
-    if (!e.target.closest || !e.target.closest("rich-textarea")) return;
+    if (!e.target.closest || !(e.target.closest("rich-textarea") || editor()?.contains(e.target))) return;
     if (shouldInject()) holdSend(e);
     else if (editor()?.innerText.trim()) live = true;
   }, true);
@@ -1186,10 +1243,10 @@
 
   // The signed-in Google account a page belongs to, by its /u/N number.
   const accountIndex = (pathname = location.pathname) => Number(pathname.match(/^\/u\/(\d+)(?:\/|$)/)?.[1] || 0);
-  // The text of one message the user sent.
+  // The text of one message the user sent, without the buttons beside it.
   function queryText(node) {
     const lines = $$(".query-text-line", node);
-    return (lines.length ? lines.map((l) => l.textContent).join("\n") : ($(".query-text", node) || node).innerText || "").trim();
+    return (lines.length ? lines.map((l) => l.textContent).join("\n") : ($('.query-text, [data-testid="user-prompt-content"]', node) || node).innerText || "").trim();
   }
 
   // ------------------------------------------------------------ panel UI

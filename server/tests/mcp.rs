@@ -150,7 +150,9 @@ fn authorize_pkce_lockout_and_refresh_rotation() {
     assert_eq!(page.header("referrer-policy"), "no-referrer");
     let csp = page.header("content-security-policy");
     assert!(csp.contains("frame-ancestors 'none'"), "{csp}");
-    assert!(csp.contains("form-action 'self' https://gemini.google.com"), "{csp}");
+    // The redirect after the form may go on through other https hosts (Google's
+    // oauth-redirect does), and form-action is checked on every hop.
+    assert!(csp.contains("form-action 'self' https:"), "{csp}");
     assert!(page.text_body().contains("<input type=\"hidden\" name=\"state\" value=\"st&amp;1\">"));
     assert!(page.text_body().contains("name=\"pairing_code\""));
     assert_eq!(m.handle(&Request::new("GET", "/authorize?response_type=code&client_id=nope&redirect_uri=https://x.example/")).status, 400);
@@ -359,7 +361,7 @@ fn protocol_answers() {
     };
     let res = init("2025-06-18");
     assert_eq!(res["result"]["protocolVersion"], "2025-06-18");
-    assert_eq!(res["result"]["serverInfo"], json!({"name": "GeminiForge", "title": "GeminiForge", "version": "1.4.0"}));
+    assert_eq!(res["result"]["serverInfo"], json!({"name": "GeminiForge", "title": "GeminiForge", "version": "1.4.1"}));
     assert_eq!(
         res["result"]["capabilities"],
         json!({"prompts": {"listChanged": false}, "resources": {"listChanged": false, "subscribe": false}, "tools": {"listChanged": false}})

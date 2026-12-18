@@ -979,12 +979,18 @@ impl Mcp {
             v if py::truthy(v) => py::py_str(v),
             _ => "Gemini".to_string(),
         };
+        // Browsers check form-action against every hop of the redirect that follows
+        // the form, not only the redirect_uri: Google's oauth-redirect page sends the
+        // browser on to other Google hosts, so naming only the redirect_uri's host
+        // blocked the sign-in and left the page sitting there. The form itself
+        // still posts only here; the redirect_uri was already checked against the
+        // client's registered ones.
         let redirect = params.iter().find(|(k, _)| *k == "redirect_uri").map(|(_, v)| v.clone()).unwrap_or_default();
         let (scheme, dest) = url_parts(&redirect);
-        let form_action = if !scheme.is_empty() && !dest.is_empty() {
-            format!("'self' {scheme}://{dest}")
-        } else {
-            "'self'".to_string()
+        let form_action = match scheme.as_str() {
+            "https" => "'self' https:".to_string(),
+            "http" => "'self' http: https:".to_string(),
+            _ => "'self'".to_string(),
         };
         let csp = format!(
             "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action {form_action}"

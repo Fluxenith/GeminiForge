@@ -337,6 +337,8 @@ test("a reply that says it is still being written counts as generating without a
     ${extract(/const BUSY_TRUST_MS = .*/)}
     ${extract(/const BUSY_HIDDEN_MS = .*/)}
     ${extract(/const halted = .*/)}
+    ${extract(/const BUSY = .*/)}
+    ${extract(/const turnBusy = .*/)}
     ${extract(/const selfBusy = .*/)}
     ${extract(/const busyTrust = .*/)}
     ${extract(/const isGenerating = .*/)}
@@ -396,7 +398,7 @@ function loadSend(onClick, { checkMs = 40, slowMs = 40, giveUpMs = 5000, quietMs
     sendButton: () => button,
     isGenerating: () => page.generating,
     responses: () => [{ innerText: page.reply }],
-    $$: (selector) => (selector === "user-query" ? new Array(page.queries) : []),
+    queries: () => new Array(page.queries),
     t: (key) => key,
     log: (line) => page.logs.push(line),
     notify: (title) => page.notices.push(title),
@@ -559,11 +561,11 @@ test("a reply is blank only when nothing but Gemini's hidden label is in it", ()
     return {
       innerText: ["Gemini 說了", answer, extra].filter(Boolean).join("\n"),
       find(selector) {
-        if (selector === "message-content") return noBody ? null : body;
+        if (/\bmessage-content\b/.test(selector)) return noBody ? null : body;
         if (selector === "img, video, canvas") return media ? {} : null;
         return null;
       },
-      findAll(selector) { return selector === ".cdk-visually-hidden" ? [label] : []; },
+      findAll(selector) { return selector.includes(".cdk-visually-hidden") ? [label] : []; },
     };
   };
   const document = { hidden: false };
@@ -571,6 +573,7 @@ test("a reply is blank only when nothing but Gemini's hidden label is in it", ()
     const $ = (s, root) => root.find(s);
     const $$ = (s, root) => root.findAll(s);
     ${extract(/const written = \(node\) => \{[\s\S]*?\n  \};/)}
+    ${extract(/const BODY = .*/)}
     ${extract(/function replyText\(resp\) \{[\s\S]*?\n  \}/)}
     ${extract(/function withoutLabels\(resp\) \{[\s\S]*?\n  \}/)}
     ${extract(/const isBlank = .*/)}
@@ -611,12 +614,13 @@ test("a tool block is read from a reply a hidden tab shows only the start of", (
     ${extract(/function scanObjects\(text, bad = \[\]\) \{[\s\S]*?\n  \}/)}
     ${extract(/const badBlock = .*/)}
     ${extract(/function normalize\(obj\) \{[\s\S]*?\n  \}/)}
+    ${extract(/const BODY = .*/)}
     ${extract(/function extractCalls\(resp, bad = \[\]\) \{[\s\S]*?\n  \}/)}
     return { extractCalls };
   })()`.replace(/\r\n/g, "\n"), { document, JSON, Object, Array, Math });
   const reply = (codes, shown, markup) => {
     const body = { innerText: shown, textContent: markup, findAll: (s) => (s === "code" ? codes : []) };
-    return { find: (s) => (s === "message-content" ? body : null) };
+    return { find: (s) => (/\bmessage-content\b/.test(s) ? body : null) };
   };
   const { extractCalls } = load();
   // The code block is drawn, but only its first piece is shown.
@@ -696,10 +700,11 @@ test("the app card is turned down in a gf_tool chat after the user's own message
   const chat = vm.runInNewContext(`(() => {
     ${extract(/const hasPrompt = .*/)}
     ${extract(/const isToolMsg = .*/)}
+    ${extract(/const mentionsApp = [\s\S]*?\)\)\);/)}
     ${extract(/const appChat = .*/)}
     ${extract(/const toolChat = .*/)}
     return { appChat, toolChat };
-  })()`, { $$: (s) => (s === "user-query" ? queries : []), queryText: (q) => q.text });
+  })()`, { $$: () => [], queries: () => queries, queryText: (q) => q.text });
   const q = (text) => ({ text });
   const decline = (steps) => !!((steps || chat.toolChat()) && !chat.appChat());
 
@@ -771,7 +776,7 @@ test("backToJson sends the redirect nudge even when declining mutates the card D
       sent: 0,
       statuses: [],
       logs: [],
-      $: (s, root) => (s === "message-content" ? root?.body || null : null),
+      $: (s, root) => (/\bmessage-content\b/.test(s) ? root?.body || null : null),
       responses: () => list,
       sameConversation: () => true,
       isGenerating: () => ctx.generating,
@@ -788,6 +793,7 @@ test("backToJson sends the redirect nudge even when declining mutates the card D
       extract(/const written = [\s\S]*?\n  \};/),
       extract(/const APP_WAIT_MS = .*/).replace("4000", "40"),
       extract(/const APP_BUSY_MS = .*/).replace("15000", "80"),
+      extract(/const BODY = .*/),
       extract(/const bodyText = .*/),
       extract(/async function backToJson\(no\) \{[\s\S]*?\n  \}/),
       "this.backToJson = backToJson;",
@@ -858,6 +864,7 @@ function loadModel({ keepModel = true, newChatModel = false } = {}) {
     modeButton: () => (page.picker ? button : null),
     $: (s, root) => root.find(s),
     $$: () => new Array(page.queries),
+    queries: () => new Array(page.queries),
     location: { get pathname() { return page.path; } },
     accountIndex: () => page.account,
     chrome: { storage: { local: { set: (v) => page.stored.push(JSON.parse(JSON.stringify(v))) } } },
@@ -1254,12 +1261,14 @@ test("shouldInject leaves Gemini's Tasks starter alone unless taskPrompt is on",
       state: { enabled: true, autoPrompt: true, taskPrompt: false },
       location: { pathname: "/app" },
       $$: () => [],
+      queries: () => [],
       responses: () => [],
       editor: () => ed,
       hasPrompt: () => false,
     };
     vm.runInNewContext([
-      extract(/const taskStarter = [\s\S]*?\n    ed\?\.getAttribute\("data-placeholder"\)\?\.trim\(\) \|\| ""\);/),
+      extract(/const taskStarter = [\s\S]*?\?\.trim\(\) \|\| ""\);/),
+      extract(/const mentionsApp = [\s\S]*?\)\)\);/),
       extract(/function shouldInject\(\) \{[\s\S]*?\n  \}/),
       "this.taskStarter = taskStarter; this.shouldInject = shouldInject;",
     ].join("\n"), ctx);
@@ -1277,4 +1286,144 @@ test("shouldInject leaves Gemini's Tasks starter alone unless taskPrompt is on",
   const chat = make("問問 Gemini", "hello");
   assert.equal(chat.taskStarter(chat.editor()), false);
   assert.equal(chat.shouldInject(), true);
+  // The newer page's editor says it in aria-placeholder.
+  const task = make(null, "look at D:\\videos");
+  task.editor().getAttribute = (name) => (name === "aria-placeholder" ? "Describe a task" : null);
+  assert.equal(task.taskStarter(task.editor()), true);
+  assert.equal(task.shouldInject(), false);
+});
+
+// ------------------------------------------------------------ the newer Gemini page
+// From December 2026 some accounts get a page of plain <section>s marked with
+// data-test-id and a Lexical editor; the tests above use the older page.
+
+// A fake Lexical editor: its state is the JSON Lexical exports, and the
+// element it edits shows that state's text.
+function loadLexical(initial = [{ type: "text", text: "typed" }]) {
+  const textOf = (root) => root.children.map((p) => p.children.map((n) => (n.type === "linebreak" ? "\n" : n.text)).join("")).join("\n\n");
+  let state = { root: { type: "root", children: [{ type: "paragraph", children: initial }] } };
+  const listeners = {};
+  const lexical = {
+    getEditorState: () => ({ toJSON: () => JSON.parse(JSON.stringify(state)) }),
+    parseEditorState: (json) => json,
+    setEditorState: (next) => { state = next; },
+  };
+  const ed = {
+    __lexicalEditor: lexical,
+    parentElement: {},
+    get textContent() { return textOf(state.root); },
+    get innerText() { return textOf(state.root); },
+    focus() {},
+    dispatchEvent(event) {
+      event.target = ed;
+      for (const fn of listeners[event.type] || []) fn(event);
+      return !event.defaultPrevented;
+    },
+  };
+  class CustomEvent {
+    constructor(type, init = {}) { this.type = type; this.detail = init.detail; this.defaultPrevented = false; }
+    preventDefault() { this.defaultPrevented = true; }
+  }
+  const document = {
+    addEventListener(type, fn) { (listeners[type] ||= []).push(fn); },
+    createRange: () => ({ selectNodeContents() {}, collapse() {} }),
+  };
+  const window = { getSelection: () => ({ removeAllRanges() {}, addRange() {} }) };
+  vm.runInNewContext(pageSrc, { window, document, JSON });
+  const send = (type, detail) => !ed.dispatchEvent(new CustomEvent(type, { detail: detail && JSON.stringify(detail) }));
+  return { ed, send, state: () => state };
+}
+
+test("page.js puts a text of many lines into the newer page's Lexical editor in one step, and empties it", () => {
+  const end = loadLexical();
+  assert.equal(end.send("geminiforge-insert", { text: "\n[gf_tool result]\r\n\tline 2\n1. kept", atStart: false }), true);
+  assert.equal(end.ed.innerText, "typed\n[gf_tool result]\n\tline 2\n1. kept");
+  const nodes = clone(end.state().root.children[0].children).map((n) => n.type);
+  assert.deepStrictEqual(nodes, ["text", "linebreak", "text", "linebreak", "tab", "text", "linebreak", "text"]);
+
+  const start = loadLexical();
+  assert.equal(start.send("geminiforge-insert", { text: "PROMPT\n\n", atStart: true }), true);
+  assert.equal(start.ed.innerText, "PROMPT\n\ntyped");
+
+  // An @ chip already in the editor stays where it was.
+  const chip = { type: "composer-mention", text: "GeminiForge" };
+  const mention = loadLexical([chip, { type: "text", text: " list" }]);
+  mention.send("geminiforge-insert", { text: "PROMPT\n", atStart: true });
+  assert.deepStrictEqual(clone(mention.state().root.children[0].children.slice(-2)), [chip, { type: "text", text: " list" }]);
+
+  assert.equal(end.send("geminiforge-clear"), true);
+  assert.equal(end.ed.innerText, "");
+  assert.equal(end.send("geminiforge-insert", { text: "", atStart: false }), false); // nothing to put in: left to content.js
+});
+
+test("the newer page's reply says it is being written with data-turn-status", () => {
+  const extract = (pattern) => {
+    const m = contentSrc.match(pattern);
+    assert.ok(m, `Missing match for ${pattern}`);
+    return m[0];
+  };
+  const { selfBusy, halted } = vm.runInNewContext(`(() => {
+    const $ = () => null;
+    ${extract(/const halted = .*/)}
+    ${extract(/const BUSY = .*/)}
+    ${extract(/const turnBusy = .*/)}
+    ${extract(/const selfBusy = .*/)}
+    return { selfBusy, halted };
+  })()`, { WeakSet });
+  const reply = (status) => ({ getAttribute: (name) => (name === "data-turn-status" ? status : null) });
+  assert.equal(selfBusy(reply("pending")), true);
+  assert.equal(selfBusy(reply("streaming")), true);
+  assert.equal(selfBusy(reply("settled")), false);
+  assert.equal(selfBusy(reply(null)), false);                 // the older page has no such mark
+  const stopped = reply("streaming");
+  halted.add(stopped);
+  assert.equal(selfBusy(stopped), false);                     // a reply that was stopped is over
+});
+
+test("the newer page's icons are no text: not in the model's name, a message, or a reply that is blank", () => {
+  const extract = (pattern) => {
+    const m = contentSrc.match(pattern);
+    assert.ok(m, `Missing match for ${pattern}`);
+    return m[0];
+  };
+  // A tiny element tree that knows the attribute selectors these helpers use.
+  const node = (attrs, kids = [], text = "") => {
+    const n = { attrs, children: kids, parent: null };
+    kids.forEach((k) => { k.parent = n; });
+    n.textContent = kids.length ? kids.map((k) => k.textContent).join("") : text;
+    n.innerText = kids.length ? kids.map((k) => k.innerText).filter(Boolean).join("\n") : text;
+    n.matches = (sel) => sel.split(", ").some((s) => s === "*" || Object.entries(attrs).some(([k, v]) => s === `[${k}="${v}"]`));
+    n.closest = (sel) => { for (let p = n; p; p = p.parent) if (p.matches(sel)) return p; return null; };
+    n.all = () => kids.flatMap((k) => [k, ...k.all()]);
+    return n;
+  };
+  const $$ = (sel, root) => root.all().filter((e) => e.matches(sel));
+  const $ = (sel, root) => $$(sel, root)[0] || null;
+  const button = node({}, [node({}, [], "Auto"), node({}, [node({ "aria-hidden": "true" }, [], "keyboard_arrow_down")])]);
+  const api = vm.runInNewContext(`(() => {
+    const modeButton = () => button;
+    ${extract(/const tidy = .*/)}
+    ${extract(/function pickedModel\(\) \{[\s\S]*?\n  \}/)}
+    ${extract(/const written = \(node\) => \{[\s\S]*?\n  \};/)}
+    ${extract(/const BODY = .*/)}
+    ${extract(/function replyText\(resp\) \{[\s\S]*?\n  \}/)}
+    ${extract(/function withoutLabels\(resp\) \{[\s\S]*?\n  \}/)}
+    ${extract(/const isBlank = .*/)}
+    ${extract(/function queryText\(node\) \{[\s\S]*?\n  \}/)}
+    return { pickedModel, replyText, isBlank, queryText };
+  })()`.replace(/\r\n/g, "\n"), { $, $$, button, document: { hidden: false } });
+  assert.deepEqual(clone(api.pickedModel()), { name: "Auto", level: "" });
+
+  const bar = () => node({ "data-testid": "chat-response-action-bar" }, ["thumb_up", "thumb_down", "content_copy"].map((w) => node({ "aria-hidden": "true" }, [], w)));
+  const empty = node({ "data-test-id": "model-response" }, [bar()]);
+  assert.equal(api.isBlank(empty, api.replyText(empty)), true);   // only the buttons: an empty reply
+  const answered = node({ "data-test-id": "model-response" }, [node({ "data-model-response-turn-id": "r_1" }, [], "Done."), bar()]);
+  assert.equal(api.replyText(answered), "Done.");
+  assert.equal(api.isBlank(answered, api.replyText(answered)), false);
+
+  const query = node({ "data-test-id": "user-query" }, [
+    node({ "data-testid": "user-prompt-content" }, [], "list D:\\videos"),
+    node({ "data-testid": "user-turn-actions" }, [node({ "aria-hidden": "true" }, [], "content_copy")]),
+  ]);
+  assert.equal(api.queryText(query), "list D:\\videos");          // without the buttons beside it
 });
