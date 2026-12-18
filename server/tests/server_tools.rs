@@ -316,6 +316,150 @@ fn read_files_and_edit_files_take_several_files_in_one_call() {
 }
 
 #[test]
+fn read_file_lists_the_symbols_of_a_file_and_reads_one_by_name() {
+    let _g = serial();
+    let tmp = sandbox("symbols");
+    let src = tmp.join("shop.rs");
+    let text = "use std::fmt;\n\n/// A shop.\npub struct Shop {\n    tax: f64,\n}\n\nimpl Shop {\n    /// Adds the tax.\n    pub fn total(&self, prices: &[f64]) -> f64 {\n        let sum: f64 = prices.iter().sum();\n        sum * (1.0 + self.tax)\n    }\n\n    fn label(&self) -> String {\n        String::from(\"shop {\")\n    }\n}\n\nfn main() {\n    println!(\"{}\", Shop { tax: 0.05 }.total(&[1.0]));\n}\n";
+    fs::write(&src, text).unwrap();
+    let path = show(&src);
+
+    let outline = call("read_file", json!({"path": path, "outline": true})).unwrap();
+    assert_eq!(
+        outline,
+        format!(
+            "{path} (22 lines, 5 symbols: first and last line, declaration)\n \
+             3-6   pub struct Shop\n \
+             8-18  impl Shop\n \
+             9-13    pub fn total(&self, prices: &[f64]) -> f64\n\
+             15-17    fn label(&self) -> String\n\
+             20-22  fn main()\n\
+             Read one with symbol: \"name\"."
+        )
+    );
+
+    // one function, whole, with its comment and the file's own line numbers
+    let total = call("read_file", json!({"path": path, "symbol": "total"})).unwrap();
+    assert_eq!(
+        total,
+        format!(
+            "{path}: fn Shop::total (lines 9-13)\n    9\t    /// Adds the tax.\n   10\t    pub fn total(&self, prices: &[f64]) -> f64 {{\n   11\t        let sum: f64 = prices.iter().sum();\n   12\t        sum * (1.0 + self.tax)\n   13\t    }}"
+        )
+    );
+    // a brace in a string does not end it early
+    assert!(call("read_file", json!({"path": path, "symbol": "Shop::label"})).unwrap().ends_with("   17\t    }"));
+    // a name two things have: both, each under its own heading
+    let both = call("read_file", json!({"path": path, "symbol": "Shop"})).unwrap();
+    assert!(both.contains("struct Shop (lines 3-6)") && both.contains("impl Shop (lines 8-18)"), "{both}");
+    // one that does not fit in limit lines says where to go on, and offset goes on
+    let part = call("read_file", json!({"path": path, "symbol": "total", "limit": 2})).unwrap();
+    assert!(part.ends_with("   10\t    pub fn total(&self, prices: &[f64]) -> f64 {\n... (total goes on to line 13; continue with offset=11)"), "{part}");
+    let rest = call("read_file", json!({"path": path, "symbol": "total", "offset": 11})).unwrap();
+    assert!(rest.contains("\n   11\t") && !rest.contains("\n   10\t") && rest.ends_with("   13\t    }"), "{rest}");
+
+    let missing = err("read_file", json!({"path": path, "symbol": "totl"}));
+    assert!(missing.starts_with(&format!("Nothing named totl in {path}. Did you mean total? It has: Shop, total, label, main.")), "{missing}");
+    let other = tmp.join("data.csv");
+    fs::write(&other, "a,b\n").unwrap();
+    assert!(err("read_file", json!({"path": show(&other), "outline": true})).starts_with("outline and symbol work for .rs .py"));
+    // without either, read_file is what it was
+    assert!(call("read_file", json!({"path": path})).unwrap().starts_with(&format!("{path} (22 lines)\n    1\tuse std::fmt;")));
+}
+
+#[test]
+fn an_edit_with_verify_is_undone_when_the_command_fails() {
+    let _g = serial();
+    let tmp = sandbox("verify");
+    proc_tools::clear_jobs();
+    let a = tmp.join("a.txt");
+    let b = tmp.join("b.txt");
+    fs::write(&a, "one\ntwo\n").unwrap();
+    fs::write(&b, "alpha\n").unwrap();
+    // passes while a.txt still has "two" in it
+    let has_two = sh(
+        "if (Select-String -Quiet -Path a.txt -Pattern 'two') { 'two is there' } else { 'two is gone'; exit 3 }",
+        "if grep -q two a.txt; then echo 'two is there'; else echo 'two is gone'; exit 3; fi",
+    );
+
+    let kept = call("edit_file", json!({"path": "a.txt", "old": "one", "new": "1", "verify": has_two})).unwrap();
+    assert!(kept.starts_with(&format!("Edited {} (1 replacement(s))", show(&a))), "{kept}");
+    assert!(kept.contains("\nverify passed.\n[job 1 finished in ") && kept.contains("[exit code 0]") && kept.contains("two is there"), "{kept}");
+    assert_eq!(fs::read_to_string(&a).unwrap(), "1\ntwo\n");
+
+    let undone = call("edit_file", json!({"path": "a.txt", "old": "two", "new": "2", "verify": has_two})).unwrap();
+    assert!(undone.starts_with("verify FAILED, so the change was undone and the files are as they were before:\n"), "{undone}");
+    assert!(undone.contains("[exit code 3]") && undone.contains("two is gone"), "{undone}");
+    assert_eq!(fs::read_to_string(&a).unwrap(), "1\ntwo\n");
+    // the version that failed is a backup, so it is not lost
+    call("restore_backup", json!({"backup_id": backup_id(&undone)})).unwrap();
+    assert_eq!(fs::read_to_string(&a).unwrap(), "1\n2\n");
+    fs::write(&a, "1\ntwo\n").unwrap();
+
+    let stays = call("edit_file", json!({"path": "a.txt", "old": "two", "new": "2", "verify": has_two, "rollback_on_fail": false})).unwrap();
+    assert!(stays.contains("\nverify FAILED. The change was kept (rollback_on_fail is false); restore_backup "), "{stays}");
+    assert_eq!(fs::read_to_string(&a).unwrap(), "1\n2\n");
+    fs::write(&a, "1\ntwo\n").unwrap();
+
+    // every file of an edit_files goes back, and a file write_file made is removed
+    let both = call(
+        "edit_files",
+        json!({"edits": [{"path": "b.txt", "old": "alpha", "new": "beta"}, {"path": "a.txt", "old": "two", "new": "2"}], "verify": has_two}),
+    )
+    .unwrap();
+    assert!(both.starts_with("verify FAILED"), "{both}");
+    assert_eq!(fs::read_to_string(&a).unwrap(), "1\ntwo\n");
+    assert_eq!(fs::read_to_string(&b).unwrap(), "alpha\n");
+    let made = call("write_file", json!({"path": "new.txt", "content": "x", "verify": sh("exit 1", "exit 1")})).unwrap();
+    assert!(made.starts_with("verify FAILED"), "{made}");
+    assert!(!tmp.join("new.txt").exists());
+
+    // a verify that is not a command is said before anything is written
+    assert_eq!(err("edit_file", json!({"path": "a.txt", "old": "1", "new": "x", "verify": 5})), "verify is a command to run (text), not int.");
+    assert_eq!(fs::read_to_string(&a).unwrap(), "1\ntwo\n");
+
+    // one that takes longer than a call may leaves the change and says how to undo it
+    let old = RUN_WAIT_MS.swap(200, Ordering::SeqCst);
+    let slow = call("edit_file", json!({"path": "a.txt", "old": "1", "new": "uno", "verify": sh("Start-Sleep -Seconds 20", "sleep 20")}));
+    RUN_WAIT_MS.store(old, Ordering::SeqCst);
+    let slow = slow.unwrap();
+    assert!(slow.contains("\nverify is still running, so the change is kept for now.") && slow.contains("still running in the background (job "), "{slow}");
+    assert_eq!(fs::read_to_string(&a).unwrap(), "uno\ntwo\n");
+    proc_tools::clear_jobs();
+}
+
+#[test]
+fn long_command_output_is_shortened_unless_asked_not_to() {
+    let _g = serial();
+    let _tmp = sandbox("compact");
+    proc_tools::clear_jobs();
+    let noisy = sh(
+        "1..600 | ForEach-Object { \"test tests::case_$_ ... ok\" }; 'error: boom'; exit 1",
+        "for i in $(seq 1 600); do echo \"test tests::case_$i ... ok\"; done; echo 'error: boom'; exit 1",
+    );
+    let short = call("run", json!({"command": noisy})).unwrap();
+    assert!(short.contains("test tests::case_1 ... ok\n... (599 more lines like it left out)\nerror: boom\n"), "{short}");
+    assert!(short.contains("[exit code 1]") && short.contains("[Output shortened from ") && short.contains(".out.log]"), "{short}");
+    assert!(short.chars().count() < 600, "{short}");
+    // the whole output is in the file the note names
+    let log = short.rsplit("read_file ").next().unwrap().trim_end_matches(']').to_string();
+    assert!(fs::read_to_string(&log).unwrap().contains("test tests::case_300 ... ok"));
+    // job_status says the same, and compact=false gives it as it was
+    assert!(call("job_status", json!({"id": 1})).unwrap().contains("... (599 more lines like it left out)"));
+    let raw = call("job_status", json!({"id": 1, "compact": false})).unwrap();
+    assert!(raw.contains("test tests::case_600 ... ok") && !raw.contains("left out)"), "{raw}");
+    let raw = call("run", json!({"command": noisy, "compact": false})).unwrap();
+    assert!(raw.contains("test tests::case_2 ... ok") && !raw.contains("left out)"), "{raw}");
+
+    // a short output is left alone, unless compact=true asks
+    let few = sh("1..5 | ForEach-Object { \"test tests::case_$_ ... ok\" }", "for i in 1 2 3 4 5; do echo \"test tests::case_$i ... ok\"; done");
+    let plain = call("run", json!({"command": few})).unwrap();
+    assert!(plain.contains("test tests::case_4 ... ok") && !plain.contains("left out)"), "{plain}");
+    let asked = call("run", json!({"command": few, "compact": true})).unwrap();
+    assert!(asked.contains("test tests::case_1 ... ok\n... (4 more lines like it left out)"), "{asked}");
+    proc_tools::clear_jobs();
+}
+
+#[test]
 fn wait_is_capped_and_validated() {
     let _g = serial();
     let started = std::time::Instant::now();
@@ -363,11 +507,11 @@ fn http_handler_security_and_tool_call() {
     let data: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(data["ok"], true);
     assert_eq!(data["languageSync"], true);
-    assert_eq!(data["version"], "1.3.2");
-    assert_eq!(data["tools"].as_array().unwrap().len(), if cfg!(windows) { 40 } else { 20 });
+    assert_eq!(data["version"], "1.4.0");
+    assert_eq!(data["tools"].as_array().unwrap().len(), if cfg!(windows) { 41 } else { 20 });
     // only macOS and Linux say which system they are
     assert_eq!(data.get("os").is_some(), !cfg!(windows));
-    assert!(body.starts_with("{\"ok\": true, \"version\": \"1.3.2\", \"cwd\": "), "{body}");
+    assert!(body.starts_with("{\"ok\": true, \"version\": \"1.4.0\", \"cwd\": "), "{body}");
 
     // a foreign Host (DNS rebinding) sees nothing
     assert_eq!(request(port, b"GET /health HTTP/1.1\r\nHost: evil.example\r\n\r\n").0, 404);

@@ -29,13 +29,23 @@ pub fn t_screenshot(a: &Args) -> Res<ToolOut> {
             state::OS_NAME
         )));
     }
+    let max_w = match a.opt("max_width") {
+        Some(v) => {
+            let n = py::int(v)?;
+            if !(240..=3840).contains(&n) {
+                return Err(Error::tool("max_width must be between 240 and 3840 pixels."));
+            }
+            n as u32
+        }
+        None => SHOT_MAX_WIDTH,
+    };
     let display = match a.opt("monitor").filter(|m| py::truthy(m)) {
         Some(m) => Some(py::int(m)?.max(1)),
         None => None,
     };
     let img = decode_png(&capture_png(display)?)?;
     let (w, h) = (img.w, img.h);
-    let img = fit_width(img);
+    let img = fit_width_to(img, max_w);
     let what = match display {
         Some(n) if cfg!(target_os = "macos") => format!("display {n}"),
         _ => "screen".to_string(),
@@ -52,13 +62,19 @@ pub fn t_screenshot(a: &Args) -> Res<ToolOut> {
     Ok(ToolOut { text: note, image: Some(image::jpeg_base64(&img, 82)?) })
 }
 
-/// Shrink to SHOT_MAX_WIDTH wide, keeping the shape (Retina and 4K screens are much wider).
-fn fit_width(img: Img) -> Img {
-    if img.w <= SHOT_MAX_WIDTH {
+/// Shrink to `max_w` wide, keeping the shape (Retina and 4K screens are much wider).
+fn fit_width_to(img: Img, max_w: u32) -> Img {
+    let max_w = max_w.clamp(240, 3840);
+    if img.w <= max_w {
         return img;
     }
-    let h = (img.h as f64 * SHOT_MAX_WIDTH as f64 / img.w as f64).round().max(1.0) as u32;
-    image::resize_lanczos(&img, SHOT_MAX_WIDTH, h)
+    let h = (img.h as f64 * max_w as f64 / img.w as f64).round().max(1.0) as u32;
+    image::resize_lanczos(&img, max_w, h)
+}
+
+#[cfg(test)]
+fn fit_width(img: Img) -> Img {
+    fit_width_to(img, SHOT_MAX_WIDTH)
 }
 
 /// The capture programs to try, in order, each told to write `file` as PNG.
@@ -155,7 +171,7 @@ fn decode_png(data: &[u8]) -> Res<Img> {
 /// Only Windows takes a screenshot after screen actions, so `tools::call_tool` never asks for these.
 pub struct ScreenMarks;
 
-pub fn screen_marks() -> ScreenMarks {
+pub fn screen_marks(_window: Option<isize>) -> ScreenMarks {
     ScreenMarks
 }
 
@@ -164,6 +180,13 @@ pub fn settle_screen(_before: &ScreenMarks, _point: Option<(i32, i32)>, _hwnd: O
 pub fn take_screenshot(
     _grid: bool, _monitor: Option<&Value>, _point: Option<(i32, i32)>, _window: Option<&Value>,
     _window_id: Option<&Value>,
+) -> Res<(String, String)> {
+    Err(crate::tools::unavailable("screenshot"))
+}
+
+pub fn take_screenshot_with_width(
+    _grid: bool, _monitor: Option<&Value>, _point: Option<(i32, i32)>, _window: Option<&Value>,
+    _window_id: Option<&Value>, _max_width: Option<u32>,
 ) -> Res<(String, String)> {
     Err(crate::tools::unavailable("screenshot"))
 }

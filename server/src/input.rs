@@ -307,6 +307,103 @@ pub fn write(text: &str, interval: f64) -> Res<()> {
     Ok(())
 }
 
+/// What an open input method says about itself (IME_CMODE_*).
+const IME_NATIVE: usize = 0x0001;
+const IME_FULL_WIDTH: usize = 0x0008;
+
+/// Whether an input method with this state takes typed letters for itself:
+/// it is open, and composing words of its own language (注音, かな, 한글) or
+/// widening letters to full width. An unanswered question counts as no.
+fn ime_in_the_way(open: Option<usize>, mode: Option<usize>) -> bool {
+    open.is_some_and(|open| open != 0) && mode.is_some_and(|mode| mode & (IME_NATIVE | IME_FULL_WIDTH) != 0)
+}
+
+/// Whether an input method with this state says letters arrive as letters: it
+/// is open in its English mode.
+fn ime_in_english_mode(open: Option<usize>, mode: Option<usize>) -> bool {
+    open.is_some_and(|open| open != 0) && mode.is_some_and(|mode| mode & (IME_NATIVE | IME_FULL_WIDTH) == 0)
+}
+
+/// Input languages whose letters go through an input method: Chinese,
+/// Japanese and Korean (the primary language of a keyboard layout).
+const IME_LANGUAGES: [usize; 3] = [0x04, 0x11, 0x12];
+
+/// Whether text should be sent as characters rather than keys: the input
+/// method says it takes letters, or the input language is Chinese, Japanese or
+/// Korean and its input method does not say it is open in its English mode.
+/// What such a method says can be about another control than the one the keys
+/// will reach: for up to half a second after a click that moves the focus (a
+/// new tab in Windows 11 Notepad, for one) it says it is closed while it still
+/// composes the letters typed then. Characters arrive right in either mode.
+fn send_as_characters(open: Option<usize>, mode: Option<usize>, layout: usize) -> bool {
+    let language = layout & 0x3ff;
+    ime_in_the_way(open, mode) || (IME_LANGUAGES.contains(&language) && !ime_in_english_mode(open, mode))
+}
+
+/// Whether letter keys pressed now could go to an input method rather than
+/// arrive as the letters themselves. Asked of the control that has the
+/// keyboard focus, with a short limit so a busy program cannot hold the call.
+pub fn ime_takes_letters() -> bool {
+    const WM_IME_CONTROL: u32 = 0x0283;
+    const IMC_GETCONVERSIONMODE: usize = 0x0001;
+    const IMC_GETOPENSTATUS: usize = 0x0005;
+    const SMTO_ABORTIFHUNG: u32 = 0x0002;
+    unsafe {
+        let mut gui =
+            ffi::GUITHREADINFO { cbSize: std::mem::size_of::<ffi::GUITHREADINFO>() as u32, ..Default::default() };
+        // The focused control can belong to another process than the window in
+        // front (a packaged app inside its frame): its thread is the one to ask.
+        let focus = match ffi::GetGUIThreadInfo(0, &mut gui) {
+            0 => 0,
+            _ => gui.hwndFocus,
+        };
+        let target = if focus != 0 { focus } else { ffi::GetForegroundWindow() };
+        let layout = ffi::GetKeyboardLayout(ffi::GetWindowThreadProcessId(target, std::ptr::null_mut())) as usize;
+        let ime = ffi::ImmGetDefaultIMEWnd(target);
+        let ask = |what: usize| -> Option<usize> {
+            if ime == 0 {
+                return None;
+            }
+            let mut answer = 0usize;
+            let sent = ffi::SendMessageTimeoutW(ime, WM_IME_CONTROL, what, 0, SMTO_ABORTIFHUNG, 200, &mut answer);
+            (sent != 0).then_some(answer)
+        };
+        send_as_characters(ask(IMC_GETOPENSTATUS), ask(IMC_GETCONVERSIONMODE), layout & 0xffff)
+    }
+}
+
+/// One UTF-16 unit as a character rather than a key: pressed and released.
+fn send_unit(unit: u16) {
+    const INPUT_KEYBOARD: u32 = 1;
+    const KEYEVENTF_UNICODE: u32 = 0x0004;
+    let event = |flags: u32| ffi::INPUT {
+        kind: INPUT_KEYBOARD,
+        u: ffi::INPUT_UNION { ki: ffi::KEYBDINPUT { wScan: unit, dwFlags: flags, ..Default::default() } },
+    };
+    let pair = [event(KEYEVENTF_UNICODE), event(KEYEVENTF_UNICODE | KEYEVENTF_KEYUP)];
+    unsafe { ffi::SendInput(pair.len() as u32, pair.as_ptr(), std::mem::size_of::<ffi::INPUT>() as i32) };
+}
+
+/// `write` for when an input method is in the way: every character is sent as
+/// the character itself, so no key reaches the input method and nothing is
+/// composed. Tab, backspace and the like are keys and are still pressed.
+pub fn write_chars(text: &str, interval: f64) -> Res<()> {
+    fail_safe_check()?;
+    let (mut utf8, mut utf16) = ([0u8; 4], [0u16; 2]);
+    for c in text.chars() {
+        if c.is_control() {
+            press_inner(c.encode_utf8(&mut utf8))?;
+        } else {
+            fail_safe_check()?;
+            c.encode_utf16(&mut utf16).iter().for_each(|unit| send_unit(*unit));
+        }
+        sleep(interval);
+        fail_safe_check()?;
+    }
+    pause();
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -326,6 +423,50 @@ mod tests {
         assert!(!is_shift_character("a"));
         assert!(!is_shift_character("enter"));
         assert!(!is_shift_character("1"));
+    }
+
+    #[test]
+    fn an_input_method_is_in_the_way_only_when_open_and_composing() {
+        // closed, or open in its English mode: keys arrive as the letters
+        assert!(!ime_in_the_way(Some(0), Some(IME_NATIVE)));
+        assert!(!ime_in_the_way(Some(1), Some(0)));
+        assert!(!ime_in_the_way(Some(1), Some(0x0400)));
+        // composing (Chinese, hiragana with its other bits, hangul), or widening letters
+        assert!(ime_in_the_way(Some(1), Some(IME_NATIVE)));
+        assert!(ime_in_the_way(Some(1), Some(0x0019)));
+        assert!(ime_in_the_way(Some(1), Some(IME_FULL_WIDTH)));
+        // a program that does not answer is typed into as before
+        assert!(!ime_in_the_way(None, Some(IME_NATIVE)));
+        assert!(!ime_in_the_way(Some(1), None));
+        assert!(!ime_in_the_way(None, None));
+    }
+
+    #[test]
+    fn text_goes_as_characters_wherever_an_input_method_may_take_letters() {
+        const ZH_TW: usize = 0x0404;
+        // the method says it composes: any language
+        assert!(send_as_characters(Some(1), Some(IME_NATIVE), ZH_TW));
+        assert!(send_as_characters(Some(1), Some(IME_NATIVE), 0x0409));
+        // Chinese, Japanese or Korean, and the method says closed (as it does just
+        // after a click moves the focus, while it still composes), or nothing
+        assert!(send_as_characters(Some(0), Some(IME_NATIVE), ZH_TW));
+        assert!(send_as_characters(Some(0), Some(0), 0x0804));
+        assert!(send_as_characters(None, None, 0x0411));
+        assert!(send_as_characters(Some(0), None, 0x0412));
+        // ... but not when it says it is open in its English mode
+        assert!(!send_as_characters(Some(1), Some(0), ZH_TW));
+        assert!(!send_as_characters(Some(1), Some(0x0400), 0x0411));
+        // other languages type keys unless the method says otherwise
+        assert!(!send_as_characters(Some(0), Some(0), 0x0409));
+        assert!(!send_as_characters(None, None, 0x0407));
+        assert!(!send_as_characters(Some(1), Some(0), 0x0419));
+    }
+
+    #[test]
+    fn input_records_have_the_size_windows_expects() {
+        // SendInput rejects a call whose record size is not exactly its own
+        let expected = if cfg!(target_pointer_width = "64") { (40, 72) } else { (28, 48) };
+        assert_eq!((std::mem::size_of::<ffi::INPUT>(), std::mem::size_of::<ffi::GUITHREADINFO>()), expected);
     }
 
     #[test]

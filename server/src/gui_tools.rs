@@ -91,18 +91,33 @@ fn draw_grid_and_cursor(img: &mut Img, ox: i32, oy: i32, scale: f64, grid: bool)
     (cx, cy, inside)
 }
 
-/// Scale an image down to SHOT_MAX_WIDTH; returns (image, real pixels per image pixel).
-pub fn fit_width(img: Img) -> (Img, f64) {
-    if img.w > SHOT_MAX_WIDTH {
-        let scale = img.w as f64 / SHOT_MAX_WIDTH as f64;
-        let h = py::round(img.h as f64 / scale).max(0) as u32;
-        (image::resize_lanczos(&img, SHOT_MAX_WIDTH, h), scale)
+/// Scale an image down to `max_w`; returns (image, real pixels per image pixel).
+pub fn fit_width_to(img: Img, max_w: u32) -> (Img, f64) {
+    let max_w = max_w.clamp(240, 3840);
+    if img.w > max_w {
+        let scale = img.w as f64 / max_w as f64;
+        let h = py::round(img.h as f64 / scale).max(1) as u32;
+        (image::resize_lanczos(&img, max_w, h), scale)
     } else {
         (img, 1.0)
     }
 }
 
-fn remember_shot(scale: f64, origin: (i32, i32), size: (u32, u32), hwnd: Option<isize>, cid: &str) {
+/// Scale an image down to SHOT_MAX_WIDTH; returns (image, real pixels per image pixel).
+pub fn fit_width(img: Img) -> (Img, f64) {
+    fit_width_to(img, SHOT_MAX_WIDTH)
+}
+
+pub fn parse_max_width(val: Option<&Value>) -> Res<Option<u32>> {
+    let Some(v) = val.filter(|v| !v.is_null()) else { return Ok(None) };
+    let n = py::int(v)?;
+    if !(240..=3840).contains(&n) {
+        return Err(Error::tool("max_width must be between 240 and 3840 pixels."));
+    }
+    Ok(Some(n as u32))
+}
+
+fn remember_shot(scale: f64, origin: (i32, i32), size: (u32, u32), hwnd: Option<isize>, cid: &str, max_w: u32, grid: bool) {
     state::with(|s| {
         s.shot_scale = scale;
         s.shot_origin = origin;
@@ -110,6 +125,8 @@ fn remember_shot(scale: f64, origin: (i32, i32), size: (u32, u32), hwnd: Option<
         s.shot_hwnd = hwnd;
         s.shot_capture_id = Some(cid.to_string());
         s.shot_time = state::now();
+        s.shot_max_width = max_w;
+        s.shot_grid = grid;
     });
 }
 
@@ -118,6 +135,14 @@ fn remember_shot(scale: f64, origin: (i32, i32), size: (u32, u32), hwnd: Option<
 pub fn take_screenshot(
     grid: bool, monitor: Option<&Value>, point: Option<(i32, i32)>, window: Option<&Value>, window_id: Option<&Value>,
 ) -> Res<(String, String)> {
+    take_screenshot_with_width(grid, monitor, point, window, window_id, None)
+}
+
+pub fn take_screenshot_with_width(
+    grid: bool, monitor: Option<&Value>, point: Option<(i32, i32)>, window: Option<&Value>, window_id: Option<&Value>,
+    max_width: Option<u32>,
+) -> Res<(String, String)> {
+    let max_w = max_width.unwrap_or(SHOT_MAX_WIDTH).clamp(240, 3840);
     let window = window.filter(|v| !v.is_null());
     let window_id = window_id.filter(|v| !v.is_null());
     if window.is_some() || window_id.is_some() {
@@ -127,9 +152,9 @@ pub fn take_screenshot(
         }
         let hwnd = w.hwnd;
         let (img, (ox, oy, _, _), method) = win::capture_window_image(hwnd)?;
-        let (mut img, scale) = fit_width(img);
+        let (mut img, scale) = fit_width_to(img, max_w);
         let cid = new_capture_id();
-        remember_shot(scale, (ox, oy), (img.w, img.h), Some(hwnd), &cid);
+        remember_shot(scale, (ox, oy), (img.w, img.h), Some(hwnd), &cid, max_w, grid);
         let (cx, cy, inside) = draw_grid_and_cursor(&mut img, ox, oy, scale, grid);
         let mouse = if inside {
             format!("red circle = mouse at {},{}", py::round(cx), py::round(cy))
@@ -161,9 +186,9 @@ pub fn take_screenshot(
     };
     let mon = mons[idx - 1];
     let img = win::grab_screen(mon.left, mon.top, mon.width, mon.height)?;
-    let (mut img, scale) = fit_width(img);
+    let (mut img, scale) = fit_width_to(img, max_w);
     let cid = new_capture_id();
-    remember_shot(scale, (mon.left, mon.top), (img.w, img.h), None, &cid);
+    remember_shot(scale, (mon.left, mon.top), (img.w, img.h), None, &cid, max_w, grid);
     let (cx, cy, inside) = draw_grid_and_cursor(&mut img, mon.left, mon.top, scale, grid);
     let others: Vec<String> = mons
         .iter()
@@ -184,11 +209,11 @@ pub fn take_screenshot(
     Ok((note, image::jpeg_base64(&img, 82)?))
 }
 
-/// A cheap fingerprint of every monitor's picture (fast waits only).
-pub struct ScreenMarks(Vec<(win::Monitor, u64)>);
+/// A cheap fingerprint of every monitor's picture, or of the one window a
+/// click that leaves the foreground alone goes to (fast waits only).
+pub struct ScreenMarks(Vec<(win::Monitor, u64)>, Option<(isize, u64)>);
 
-fn monitor_mark(m: &win::Monitor) -> Option<u64> {
-    let img = win::grab_screen(m.left, m.top, m.width, m.height).ok()?;
+fn img_mark(img: &Img) -> u64 {
     // FNV-1a over every third pixel of every third row
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let row = img.w as usize * 3;
@@ -199,20 +224,46 @@ fn monitor_mark(m: &win::Monitor) -> Option<u64> {
             }
         }
     }
-    Some(h)
+    h
 }
 
-/// What the monitors show right now, taken before a screen action.
-pub fn screen_marks() -> ScreenMarks {
-    ScreenMarks(win::list_monitors().into_iter().filter_map(|m| monitor_mark(&m).map(|h| (m, h))).collect())
+fn monitor_mark(m: &win::Monitor) -> Option<u64> {
+    let img = win::grab_screen(m.left, m.top, m.width, m.height).ok()?;
+    Some(img_mark(&img))
+}
+
+/// The window's own picture, as its screenshot takes it (it may be covered).
+fn window_mark(hwnd: isize) -> Option<u64> {
+    if !win::is_window(hwnd) {
+        return None;
+    }
+    let (img, _, _) = win::capture_window_image(hwnd).ok()?;
+    Some(img_mark(&img))
+}
+
+/// What the screen shows right now, taken before a screen action: the
+/// monitors, or only `window` when the screenshot after it will be of that
+/// window alone.
+pub fn screen_marks(window: Option<isize>) -> ScreenMarks {
+    if let Some(hwnd) = window.filter(|h| *h != 0) {
+        return ScreenMarks(Vec::new(), window_mark(hwnd).map(|m| (hwnd, m)));
+    }
+    ScreenMarks(win::list_monitors().into_iter().filter_map(|m| monitor_mark(&m).map(|h| (m, h))).collect(), None)
 }
 
 /// Fast wait before the screenshot that follows a screen action: go on once
-/// the monitor has changed since `before` and then stayed the same for 0.2 s.
-/// A screen that never changes, or never stops changing (a video), gets the
-/// full `max` seconds, as with the fixed wait.
+/// the monitor (or `hwnd`, for a window-only screenshot) has changed since
+/// `before` and then stayed the same for 0.2 s. A picture that never changes,
+/// or never stops changing (a video), gets the full `max` seconds, as with the
+/// fixed wait; so does a window that was not read before the action.
 pub fn settle_screen(before: &ScreenMarks, point: Option<(i32, i32)>, hwnd: Option<isize>, max: f64) {
-    const STEADY: f64 = 0.2;
+    if let Some(hwnd) = hwnd.filter(|h| *h != 0) {
+        match before.1 {
+            Some((h, mark)) if h == hwnd => settle_mark(mark, max, || window_mark(hwnd)),
+            _ => sleep(max),
+        }
+        return;
+    }
     let (px, py_) = point.unwrap_or_else(input::position);
     let mons = win::list_monitors();
     let mon = mons
@@ -220,16 +271,92 @@ pub fn settle_screen(before: &ScreenMarks, point: Option<(i32, i32)>, hwnd: Opti
         .find(|m| m.left <= px && px < m.left + m.width && m.top <= py_ && py_ < m.top + m.height)
         .or(mons.first())
         .copied();
-    let known = mon.and_then(|m| before.0.iter().find(|(b, _)| *b == m).map(|(_, h)| (m, *h)));
-    // a window-only screenshot (background clicks) keeps the fixed wait
-    let (Some((mon, before_mark)), None) = (known, hwnd) else {
-        sleep(max);
-        return;
-    };
+    match mon.and_then(|m| before.0.iter().find(|(b, _)| *b == m).map(|(_, h)| (m, *h))) {
+        Some((mon, mark)) => settle_mark(mark, max, || monitor_mark(&mon)),
+        None => sleep(max),
+    }
+}
+
+/// A 32x32 RGB sample of a window or monitor for detecting abrupt visual changes
+/// (e.g. unexpected popups, chain prompts or phase transitions during gui_batch).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScreenSample {
+    pub hwnd: Option<isize>,
+    pub mon: Option<win::Monitor>,
+    pub rgb: Vec<[u8; 3]>,
+}
+
+pub fn sample_image(img: &Img) -> Vec<[u8; 3]> {
+    const GRID: usize = 32;
+    if img.w == 0 || img.h == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(GRID * GRID);
+    let row = img.w as usize * 3;
+    for gy in 0..GRID {
+        let y = ((gy * 2 + 1) * img.h as usize / (GRID * 2)).min(img.h as usize - 1);
+        for gx in 0..GRID {
+            let x = ((gx * 2 + 1) * img.w as usize / (GRID * 2)).min(img.w as usize - 1);
+            let off = y * row + x * 3;
+            out.push([img.rgb[off], img.rgb[off + 1], img.rgb[off + 2]]);
+        }
+    }
+    out
+}
+
+/// Fraction of sampled grid cells (0.0..=1.0) whose RGB channel delta exceeds `tol`.
+pub fn sample_diff_ratio(a: &[[u8; 3]], b: &[[u8; 3]], tol: u8) -> f64 {
+    if a.is_empty() || a.len() != b.len() {
+        return 0.0;
+    }
+    let changed = a
+        .iter()
+        .zip(b.iter())
+        .filter(|(p, q)| {
+            p[0].abs_diff(q[0]) > tol || p[1].abs_diff(q[1]) > tol || p[2].abs_diff(q[2]) > tol
+        })
+        .count();
+    changed as f64 / a.len() as f64
+}
+
+pub fn capture_sample(target_hwnd: Option<isize>) -> Option<ScreenSample> {
+    if let Some(hwnd) = target_hwnd.filter(|h| *h != 0) {
+        if !win::is_window(hwnd) {
+            return None;
+        }
+        let (img, _, _) = win::capture_window_image(hwnd).ok()?;
+        return Some(ScreenSample { hwnd: Some(hwnd), mon: None, rgb: sample_image(&img) });
+    }
+    let (px, py_) = input::position();
+    let mons = win::list_monitors();
+    let mon = mons
+        .iter()
+        .find(|m| m.left <= px && px < m.left + m.width && m.top <= py_ && py_ < m.top + m.height)
+        .or(mons.first())
+        .copied()?;
+    let img = win::grab_screen(mon.left, mon.top, mon.width, mon.height).ok()?;
+    Some(ScreenSample { hwnd: None, mon: Some(mon), rgb: sample_image(&img) })
+}
+
+pub fn recapture_like(prev: &ScreenSample) -> Option<Vec<[u8; 3]>> {
+    if let Some(hwnd) = prev.hwnd {
+        if !win::is_window(hwnd) {
+            return None;
+        }
+        let (img, _, _) = win::capture_window_image(hwnd).ok()?;
+        return Some(sample_image(&img));
+    }
+    let mon = prev.mon?;
+    let img = win::grab_screen(mon.left, mon.top, mon.width, mon.height).ok()?;
+    Some(sample_image(&img))
+}
+
+fn settle_mark(before: u64, max: f64, read: impl Fn() -> Option<u64>) {
+    const STEADY: f64 = 0.2;
     let deadline = state::now() + max;
-    let (mut last, mut last_change, mut changed) = (before_mark, state::now(), false);
+    let (mut last, mut last_change, mut changed) = (before, state::now(), false);
     loop {
-        let Some(mark) = monitor_mark(&mon) else {
+        let Some(mark) = read() else {
             sleep((deadline - state::now()).max(0.0));
             return;
         };
@@ -238,7 +365,7 @@ pub fn settle_screen(before: &ScreenMarks, point: Option<(i32, i32)>, hwnd: Opti
             last = mark;
             last_change = now;
         }
-        changed |= mark != before_mark;
+        changed |= mark != before;
         if (changed && now - last_change >= STEADY) || now >= deadline {
             return;
         }
@@ -249,6 +376,12 @@ pub fn settle_screen(before: &ScreenMarks, point: Option<(i32, i32)>, hwnd: Opti
 /// `type_text`: plain ASCII is typed key by key, anything else is pasted.
 pub fn type_text(text: &str) -> Res<()> {
     if text.is_ascii() && !text.contains('\n') {
+        // Keys pressed into an open Chinese, Japanese or Korean input method
+        // become a word it is composing, not the text: there the characters
+        // are sent as characters.
+        if input::ime_takes_letters() {
+            return input::write_chars(text, 0.01);
+        }
         return input::write(text, 0.01);
     }
     let old = win::clipboard_get().ok();
@@ -342,8 +475,15 @@ pub fn valid_button(button: &Value) -> Res<String> {
 // ---------------------------------------------------------------- tools
 
 pub fn t_screenshot(a: &Args) -> Res<ToolOut> {
-    let (note, image) =
-        take_screenshot(a.truthy("grid", true), a.get("monitor"), None, a.get("window"), a.get("window_id"))?;
+    let max_w = parse_max_width(a.opt("max_width"))?;
+    let (note, image) = take_screenshot_with_width(
+        a.truthy("grid", true),
+        a.get("monitor"),
+        None,
+        a.get("window"),
+        a.get("window_id"),
+        max_w,
+    )?;
     Ok(ToolOut { text: note, image: Some(image) })
 }
 
@@ -493,7 +633,7 @@ pub fn t_focus_window(a: &Args) -> Res<ToolOut> {
     let w = win::find_window(a.get("title"), a.get("window_id"))?;
     win::activate(w.hwnd, w.hidden)?;
     set_focus_point(win::window_center(w.hwnd));
-    Ok(format!("Switched to window \"{}\"", py::prefix(&w.title, 80)).into())
+    Ok(format!("Switched to window \"{}\" (window_id={})", py::prefix(&w.title, 80), w.hwnd).into())
 }
 
 /// Close-up of part of the last screenshot; does not change click coordinates.

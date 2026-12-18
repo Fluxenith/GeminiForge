@@ -14,7 +14,9 @@ gf_find_exe() {
   EXE="$GF_DIR/server/target/release/geminiforge-server"
   [ -x "$HOME/.cargo/bin/cargo" ] && PATH="$HOME/.cargo/bin:$PATH"
   if ! command -v cargo >/dev/null 2>&1; then
-    echo "$MSG_NO_CARGO"
+    echo "$MSG_NO_EXE"
+    echo "$MSG_GET_ZIP"
+    echo "$MSG_OR_RUST"
     return 1
   fi
   echo "$MSG_FIRST_RUN"

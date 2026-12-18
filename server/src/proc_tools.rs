@@ -3,6 +3,7 @@
 use crate::ffi;
 #[cfg(windows)]
 use crate::fs_tools::expandvars;
+use crate::compact;
 use crate::fs_tools::{resolve, show};
 use crate::py::{self, Error, Res};
 use crate::state::{self, MAX_JOBS, MAX_OUTPUT};
@@ -22,6 +23,11 @@ use std::sync::{Arc, Mutex};
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 #[cfg(windows)]
 const PS_PREFIX: &str = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;$OutputEncoding=[System.Text.Encoding]::UTF8;";
+
+/// `compact: true` asks for about this many characters of a command's output.
+const SHORT_OUTPUT: usize = 6000;
+/// A check that passed has little to say.
+const PASSED_OUTPUT: usize = 1500;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Killed {
@@ -110,17 +116,27 @@ fn decode_file(path: &str) -> String {
     fs::read(path).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default()
 }
 
-fn job_text(jid: i64, job: &Job, tail: Option<usize>) -> String {
-    let mut out = decode_file(&job.out);
-    let err = decode_file(&job.err);
-    if let Some(t) = tail {
-        if t > 0 && py::len(&out) > t {
-            out = format!("… (earlier output omitted)\n{}", py::suffix(&out, t));
-        }
+/// Whether a long output is shortened: `compact` in the call, or by its length.
+#[derive(Clone, Copy, PartialEq)]
+enum Shorten {
+    /// when it is longer than compact::AUTO_OVER
+    Auto,
+    /// always, to about this many characters
+    To(usize),
+    No,
+}
+
+fn shorten_arg(a: &Args) -> Shorten {
+    match a.opt("compact") {
+        None => Shorten::Auto,
+        Some(v) if py::truthy(v) => Shorten::To(SHORT_OUTPUT),
+        Some(_) => Shorten::No,
     }
-    let code = job.poll();
+}
+
+fn job_head(jid: i64, job: &Job) -> String {
     let secs = (state::now() - job.started) as i64;
-    let head = match code {
+    match job.poll() {
         None => {
             let rem = ((job.deadline - state::now()) as i64).max(0);
             format!("[job {jid} running for {secs}s; force-stopped in at most {rem}s]")
@@ -130,7 +146,49 @@ fn job_text(jid: i64, job: &Job, tail: Option<usize>) -> String {
             Killed::Timeout => format!("[job {jid} stopped after timeout] [exit code {code}]"),
             Killed::No => format!("[job {jid} finished in {secs}s] [exit code {code}]"),
         },
+    }
+}
+
+/// What a command that has ended printed, shortened (see compact.rs): at most
+/// about `total` characters, with where to read all of it when some was left out.
+fn short_output(job: &Job, out: &str, err: &str, total: usize) -> String {
+    let err_short = if py::strip(err).is_empty() { String::new() } else { compact::compact(err, total * 3 / 10) };
+    let out_short = compact::compact(out, total.saturating_sub(py::len(&err_short)));
+    let mut text = out_short.clone();
+    if !err_short.is_empty() {
+        text.push_str(&format!("\n[stderr]\n{err_short}"));
+    }
+    let (was, now) = (py::len(out) + py::len(err), py::len(&out_short) + py::len(&err_short));
+    if now + 200 < was {
+        let files = if err_short.is_empty() { job.out.clone() } else { format!("{} and {}", job.out, job.err) };
+        text.push_str(&format!(
+            "\n[Output shortened from {} to {} characters: runs of passing, progress and repeated lines are counted, not shown. All of it: read_file {files}]",
+            py::commas(was as u64),
+            py::commas(now as u64)
+        ));
+    }
+    text
+}
+
+fn job_text(jid: i64, job: &Job, tail: Option<usize>, shorten: Shorten) -> String {
+    let mut out = decode_file(&job.out);
+    let err = decode_file(&job.err);
+    let head = job_head(jid, job);
+    let long = py::len(&out) + py::len(&err) > compact::AUTO_OVER;
+    // while it runs, the newest output is what is asked for
+    let total = match shorten {
+        Shorten::To(n) => Some(n),
+        Shorten::Auto if long => Some(MAX_OUTPUT - 2000),
+        _ => None,
     };
+    if let Some(total) = total.filter(|_| job.poll().is_some()) {
+        return format!("{head} [folder {}]\n{}", job.cwd, short_output(job, &out, &err, total));
+    }
+    if let Some(t) = tail {
+        if t > 0 && py::len(&out) > t {
+            out = format!("… (earlier output omitted)\n{}", py::suffix(&out, t));
+        }
+    }
     let mut text = format!("{head} [folder {}]\n{out}", job.cwd);
     if !py::strip(&err).is_empty() {
         text.push_str(&format!("\n[stderr]\n{}", py::suffix(&err, 4000)));
@@ -182,8 +240,8 @@ fn workdir(a: &Args) -> Res<PathBuf> {
     Ok(dir)
 }
 
-fn command_text(a: &Args) -> Res<String> {
-    match a.req("command") {
+fn command_text(command: &Value) -> Res<String> {
+    match command {
         #[cfg(windows)]
         Value::String(s) => Ok(format!("{PS_PREFIX}{s}")),
         #[cfg(not(windows))]
@@ -224,11 +282,9 @@ fn shell(script: &str, dir: &Path) -> Command {
     cmd
 }
 
-pub fn t_run(a: &Args) -> Res<ToolOut> {
-    let dir = workdir(a)?;
-    let timeout = py::int(&a.or("timeout", json!(120)))?.clamp(1, 900);
-    let ps = command_text(a)?;
-    let command = py::py_str(a.req("command"));
+/// Start a command as a job: its output goes to two files in the temporary folder.
+fn start_job(dir: &Path, command: &Value, timeout: i64) -> Res<(i64, Arc<Job>)> {
+    let ps = command_text(command)?;
     let jid = {
         let mut all = jobs();
         if all.len() >= MAX_JOBS {
@@ -248,7 +304,7 @@ pub fn t_run(a: &Args) -> Res<ToolOut> {
     let child = {
         let fo = fs::File::create(&out).map_err(|e| py::os_error(&e, Some(&out)))?;
         let fe = fs::File::create(&err).map_err(|e| py::os_error(&e, Some(&err)))?;
-        let mut cmd = shell(&ps, &dir);
+        let mut cmd = shell(&ps, dir);
         cmd.stdout(fo).stderr(fe);
         cmd.spawn().map_err(|e| py::os_error(&e, None))?
     };
@@ -258,30 +314,74 @@ pub fn t_run(a: &Args) -> Res<ToolOut> {
         child: Mutex::new(child),
         out,
         err,
-        cmd: command,
-        cwd: show(&dir),
+        cmd: py::py_str(command),
+        cwd: show(dir),
         started: now,
         deadline: now + timeout as f64,
         killed: Mutex::new(Killed::No),
     });
     jobs().insert(jid, job.clone());
+    Ok((jid, job))
+}
+
+/// Wait for a job as long as a tool call may take. Returns whether it ended;
+/// one that did not is left running, and stopped when its time is up.
+fn wait_job(job: &Arc<Job>, timeout: i64) -> bool {
     let run_wait = state::run_wait();
     job.wait((timeout as f64).min(run_wait));
     if job.poll().is_none() && timeout as f64 <= run_wait {
-        kill_if_running(&job, Killed::Timeout, true);
+        kill_if_running(job, Killed::Timeout, true);
         job.wait(10.0);
     }
     if job.poll().is_none() {
         let watched = job.clone();
         std::thread::spawn(move || watchdog(watched));
-        return Ok(format!(
-            "{}\n\nThe command is still running in the background (job {jid}, PID {}). Use job_status {{id: {jid}, seconds: 30}} to wait for it and get the output; stop it with stop_job {{id: {jid}}}.",
-            job_text(jid, &job, Some(3000)),
-            job.pid
-        )
-        .into());
+        return false;
     }
-    Ok(job_text(jid, &job, None).into())
+    true
+}
+
+fn still_running(jid: i64, job: &Job) -> String {
+    format!(
+        "{}\n\nThe command is still running in the background (job {jid}, PID {}). Use job_status {{id: {jid}, seconds: 30}} to wait for it and get the output; stop it with stop_job {{id: {jid}}}.",
+        job_text(jid, job, Some(3000), Shorten::No),
+        job.pid
+    )
+}
+
+pub fn t_run(a: &Args) -> Res<ToolOut> {
+    let dir = workdir(a)?;
+    let timeout = py::int(&a.or("timeout", json!(120)))?.clamp(1, 900);
+    let (jid, job) = start_job(&dir, a.req("command"), timeout)?;
+    if !wait_job(&job, timeout) {
+        return Ok(still_running(jid, &job).into());
+    }
+    Ok(job_text(jid, &job, None, shorten_arg(a)).into())
+}
+
+/// How the command given as `verify` to an edit came out.
+pub struct Check {
+    /// None: still running when the call had to return
+    pub passed: Option<bool>,
+    /// what it printed, shortened; much shorter when it passed
+    pub text: String,
+}
+
+/// Run the command an edit is checked with, in the current folder. It passed
+/// when it ended by itself with exit code 0.
+pub fn check(command: &Value) -> Res<Check> {
+    let dir = PathBuf::from(state::cwd());
+    if !dir.is_dir() {
+        return Err(Error::tool(format!("Folder not found: {}", show(&dir))));
+    }
+    let timeout = 120;
+    let (jid, job) = start_job(&dir, command, timeout)?;
+    if !wait_job(&job, timeout) {
+        return Ok(Check { passed: None, text: still_running(jid, &job) });
+    }
+    let passed = job.poll() == Some(0) && job.killed() == Killed::No;
+    let room = if passed { PASSED_OUTPUT } else { SHORT_OUTPUT };
+    Ok(Check { passed: Some(passed), text: job_text(jid, &job, None, Shorten::To(room)) })
 }
 
 pub fn t_job_status(a: &Args) -> Res<ToolOut> {
@@ -309,7 +409,7 @@ pub fn t_job_status(a: &Args) -> Res<ToolOut> {
     };
     let seconds = py::float(&a.or("seconds", json!(0)))?;
     job.wait(seconds.min(state::run_wait()).max(0.0));
-    Ok(job_text(jid, &job, Some(MAX_OUTPUT - 2000)).into())
+    Ok(job_text(jid, &job, Some(MAX_OUTPUT - 2000), shorten_arg(a)).into())
 }
 
 pub fn t_stop_job(a: &Args) -> Res<ToolOut> {
@@ -322,12 +422,12 @@ pub fn t_stop_job(a: &Args) -> Res<ToolOut> {
     if kill_if_running(&job, Killed::Stopped, false) {
         job.wait(10.0);
     }
-    Ok(job_text(jid, &job, Some(3000)).into())
+    Ok(job_text(jid, &job, Some(3000), Shorten::No).into())
 }
 
 pub fn t_start_process(a: &Args) -> Res<ToolOut> {
     let dir = workdir(a)?;
-    let ps = command_text(a)?;
+    let ps = command_text(a.req("command"))?;
     let log = temp_dir().join(format!("geminiforge_{}_{}.log", state::now() as i64, ffi::token_hex(3)));
     let pid = {
         let f = fs::File::create(&log).map_err(|e| py::os_error(&e, Some(&show(&log))))?;

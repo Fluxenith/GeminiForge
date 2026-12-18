@@ -102,8 +102,11 @@ Covers files and backups, commands and background jobs, the HTTP safety checks, 
 - **JSON parsing is strict**: no `NaN` / `Infinity` or lone surrogates, nesting up to 128 levels.
 - **Files in legacy encodings**: text that is not UTF-8 is tried as cp950, then gbk (Windows code pages, private-use characters excluded).
 - **OCR** uses Windows.Media.Ocr in-process.
-- **Typing**: ASCII characters the current keyboard layout cannot type are skipped.
+- **Typing**: ASCII text is typed key by key, and characters the current keyboard layout cannot type are skipped; other text is pasted. When the focused control has an input method open in its own language or in full-width mode (Chinese, Japanese, Korean), keys would be composed into a word of that language, so the characters are sent as characters instead (`SendInput` with `KEYEVENTF_UNICODE`); Tab and Backspace are still keys, and the input method's mode is left as it was (`input::ime_takes_letters`, `input::write_chars`).
+- **`type_element` on a box that stays empty**: when the box reports its value and reports none after text was typed without Enter, the result says `still empty: the text did not arrive` (a read-only box, a window that takes no input from here).
 - **Relative `open` targets** resolve against the server's working folder (`server\`).
+- **Screenshot after a screen action**: `click_element`, `click_elements` and `type_element` report their result in text, so no screenshot follows them; the other screen actions are followed by one. `screenshot: true` or `false` in the call decides either way. A `gui_batch` goes by its steps and returns its last step's output in full (`tools::shot_by_default`).
+- **Element names** in `click_element`, `click_elements` and `type_element` are looked for in three places, and the first that has the name decides: the last `ui_elements` list by whole name, the window itself by whole name (letter case aside), the list by part of the name. The window is `window_id`, or the listed window without one, so a control whose name is already known needs no `ui_elements` call first. Part of a name is never enough in the window, which nobody has listed: a name that is missing or held by several controls clicks nothing, and the error lists what the window has. Of several with the name, the one that is on screen and enabled wins, and `type_element` takes an input box before a button (`ui_tools::ui_info`, `ui_tools::pick_seen`).
 - **Links in `find_files` / `search`**: junctions are followed, directory symlinks are not.
 - Message texts are read from `extension\_locales` at run time; if the project folder cannot be found, the copy built into the exe is used.
 
@@ -114,6 +117,7 @@ Covers files and backups, commands and background jobs, the HTTP safety checks, 
 - The screen-crop fallback when `PrintWindow` fails (DirectX, protected windows).
 - The slow walk when reading the whole UIA tree from the cache fails; a node that fails is skipped.
 - OCR timeouts (15 s) and missing language packs.
+- Typing past an open input method was checked with Microsoft Bopomofo in a plain and a rich text box; Japanese, Korean and other vendors' input methods, and web pages, were not.
 - The MCP entry has not been tested over Tailscale with the real Gemini, only with a scripted client on this machine. The approval window was checked for layout and automatic denial on timeout; the buttons themselves are verified by tests with a stand-in.
 
 ## Code layout

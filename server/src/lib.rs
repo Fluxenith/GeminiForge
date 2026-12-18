@@ -7,12 +7,14 @@
 
 pub mod approve;
 pub mod backups;
+pub mod compact;
 pub mod crypto;
 pub mod fs_tools;
 pub mod http;
 pub mod image;
 pub mod lang;
 pub mod mcp;
+pub mod outline;
 pub mod proc_tools;
 pub mod py;
 pub mod state;

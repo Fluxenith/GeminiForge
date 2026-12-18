@@ -30,10 +30,10 @@ fn resolve_win_hwnd(window: Option<&Value>, window_id: Option<&Value>) -> Res<(i
     Ok((hwnd, title, win::window_process_id(hwnd)))
 }
 
-/// Capture a window cleanly and run native Windows OCR with Set-of-Mark numbered boxes.
-fn ocr_window(
+/// Capture a window cleanly, populate `state.ocr` / `state.shot_*`, and return (formatted_text, item_count, image_if_overlay).
+pub fn run_ocr_scan(
     window: Option<&Value>, window_id: Option<&Value>, filter: &Value, overlay: bool, max: &Value,
-) -> Res<ToolOut> {
+) -> Res<(ToolOut, usize)> {
     state::with(|s| {
         s.ocr.clear();
         s.ocr_meta = None;
@@ -116,12 +116,19 @@ fn ocr_window(
         }
         format!("{head}\n{}", lines.join("\n"))
     };
+    let count = items.len();
     if overlay {
         let indexed: Vec<(i64, &OcrItem)> = items.iter().enumerate().map(|(i, it)| (i as i64 + 1, it)).collect();
         let marked = ocr::draw_som_overlay(&disp, &indexed, scale);
-        return Ok(ToolOut { text: out_text, image: Some(image::jpeg_base64(&marked, 84)?) });
+        return Ok((ToolOut { text: out_text, image: Some(image::jpeg_base64(&marked, 84)?) }, count));
     }
-    Ok(out_text.into())
+    Ok((out_text.into(), count))
+}
+
+fn ocr_window(
+    window: Option<&Value>, window_id: Option<&Value>, filter: &Value, overlay: bool, max: &Value,
+) -> Res<ToolOut> {
+    Ok(run_ocr_scan(window, window_id, filter, overlay, max)?.0)
 }
 
 pub fn t_ocr_window(a: &Args) -> Res<ToolOut> {
@@ -129,7 +136,7 @@ pub fn t_ocr_window(a: &Args) -> Res<ToolOut> {
         a.get("window"),
         a.get("window_id"),
         &a.or("filter", Value::Null),
-        a.truthy("overlay", true),
+        a.truthy("overlay", false),
         &a.or("max", json!(120)),
     )
 }
@@ -228,4 +235,21 @@ pub fn t_click_text(a: &Args) -> Res<ToolOut> {
     })?;
     let suffix = if restore_focus { " (restored previous window)" } else { "" };
     Ok(format!("Clicked OCR {label} at ({rx},{ry}) in window_id={hwnd}{suffix}").into())
+}
+
+/// What a window shows after click_text, read with OCR instead of a
+/// screenshot. The marks are read again too, so click_text by id goes by
+/// what the window shows now, under the capture_id given here.
+pub fn ocr_report(hwnd: isize) -> Option<String> {
+    if !win::is_window(hwnd) {
+        return None;
+    }
+    let (out, count) = run_ocr_scan(None, Some(&json!(hwnd as i64)), &Value::Null, false, &json!(40)).ok()?;
+    let cid = state::with(|s| s.ocr_meta.as_ref().map(|m| m.capture_id.clone()))?;
+    let marks: Vec<&str> = out.text.lines().skip(1).take(20).collect();
+    Some(if count == 0 {
+        format!("OCR of window_id={hwnd} now: no text (capture_id={cid})")
+    } else {
+        format!("OCR of window_id={hwnd} now (capture_id={cid}, {count} block(s)): {}", marks.join(" | "))
+    })
 }

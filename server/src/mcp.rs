@@ -53,7 +53,8 @@ const DEFAULT_REDIRECT_HOSTS: &[&str] = &[
 
 pub const READ_ONLY: &[&str] = &[
     "cd", "list_dir", "read_file", "read_files", "search", "find_files", "screenshot", "wait", "wait_for",
-    "job_status", "clipboard_get", "list_windows", "ui_elements", "read_window", "ocr_window", "zoom", "list_backups",
+    "job_status", "clipboard_get", "list_windows", "inspect_window", "ui_elements", "read_window", "ocr_window", "zoom",
+    "list_backups",
 ];
 
 const PROTOCOL_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
@@ -1823,6 +1824,13 @@ mod tests {
             Value::Object(out),
             json!({"x": 5, "y": 7, "button": "left", "clicks": 1, "background": false, "cursor_jump": false, "restore_focus": false, "screenshot": true})
         );
+        // an action that reports in text asks for no screenshot; a batch leaves it to its steps
+        let out = validate(tool("click_element"), &args(json!({"name": "OK"}))).unwrap();
+        assert_eq!(Value::Object(out), json!({"name": "OK", "button": "left", "clicks": 1, "restore_focus": false, "screenshot": false}));
+        let out = validate(tool("gui_batch"), &args(json!({"steps": [{"action": "wait"}]}))).unwrap();
+        assert_eq!(Value::Object(out), json!({"steps": [{"action": "wait"}], "restore_focus": false}));
+        let out = validate(tool("gui_batch"), &args(json!({"steps": [{"action": "wait"}], "screenshot": true}))).unwrap();
+        assert_eq!(out["screenshot"], true);
         let out = validate(tool("job_status"), &args(json!({"id": null}))).unwrap();
         // a default is passed on as written (pydantic does not convert defaults)
         assert_eq!(Value::Object(out), json!({"seconds": 0}));
@@ -1853,6 +1861,10 @@ mod tests {
             let mut expected: Vec<&str> = def.params.iter().map(|(n, _)| *n).collect();
             if tools::SCREEN_ACTIONS.contains(&def.name) {
                 expected.push("screenshot");
+                // what the schema promises a call that does not say is what the tool server does
+                let promised = spec.params.last().and_then(|p| p.default.clone());
+                let does = (def.name != "gui_batch").then(|| json!(tools::shot_by_default(def.name, &Map::new())));
+                assert_eq!(promised, does, "{}", def.name);
             }
             let got: Vec<&str> = spec.params.iter().map(|p| p.name.as_str()).collect();
             assert_eq!(got, expected, "{}", def.name);

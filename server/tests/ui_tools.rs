@@ -94,16 +94,27 @@ fn window_title_or_process_change_rejects_cached_control() {
 fn batch_checks_entire_plan_before_first_click() {
     let _g = serial();
     seed_ui();
-    // an unknown name anywhere in the plan stops it before anything is clicked
+    // A name the list lacks is looked for in the window itself, before anything
+    // is clicked: hwnd 12 is not a real window, so the plan stops there.
+    let gone = "That window is gone or its title changed; run list_windows / ui_elements again.";
     assert_eq!(
         err("click_elements", json!({"window_id": 12, "names": ["Seven", "Minus", "Equals"], "screenshot": false})),
-        "No element named \"Minus\" in the last ui_elements result."
+        gone
     );
+    // a list of another window is not used for this one
+    assert_eq!(err("click_elements", json!({"window_id": 99, "names": ["Seven"], "screenshot": false})), gone);
+    assert_eq!(err("click_element", json!({"window_id": 99, "name": "Seven", "screenshot": false})), gone);
+    // a number is only ever a number in the list
     assert_eq!(
-        err("click_elements", json!({"window_id": 99, "names": ["Seven"], "screenshot": false})),
+        err("click_element", json!({"window_id": 99, "id": 1, "screenshot": false})),
         "The element is not in the given window_id; run ui_elements again."
     );
     state::with(|s| s.ui.clear());
+    // no list and no window: there is nowhere to look
+    assert_eq!(
+        err("click_element", json!({"name": "Seven", "screenshot": false})),
+        "No element named \"Seven\": pass window_id to look for it in that window, or run ui_elements first."
+    );
 }
 
 #[test]
@@ -170,7 +181,7 @@ fn gui_batch_validation_and_stop_on_error() {
     assert_eq!(err("gui_batch", json!({"steps": ["click"]})), "Step 1 must be a JSON object.");
     assert_eq!(
         err("gui_batch", json!({"steps": [{"action": "run", "command": "x"}]})),
-        "Step 1 has unsupported action 'run'. Allowed: click, click_element, click_text, double_click, focus_window, key, ocr_window, read_window, right_click, scroll, type, type_element, ui_elements, wait, wait_for"
+        "Step 1 has unsupported action 'run'. Allowed: click, click_element, click_text, double_click, focus_window, inspect_window, key, ocr_window, read_window, right_click, scroll, type, type_element, ui_elements, wait, wait_for"
     );
     assert!(err("gui_batch", json!({"steps": [{"args": {}}]})).starts_with("Step 1 has unsupported action None."));
     assert_eq!(err("gui_batch", json!({"steps": [{"action": "wait", "args": 5}]})), "Step 1 args must be a JSON object.");
@@ -214,4 +225,53 @@ fn live_ui_elements_and_read_window_only_read() {
     assert!(head.starts_with("Window \"") && head.contains(" [chars 0-"), "{head}");
     assert_eq!(win::foreground(), before, "reading a window must not change the foreground window");
     state::with(|s| s.ui.clear());
+}
+
+#[test]
+fn live_unknown_name_reads_the_window_and_clicks_nothing() {
+    let _g = serial();
+    let Some(w) = readable_window() else {
+        eprintln!("skipped: no visible window to read");
+        return;
+    };
+    let before = win::foreground();
+    state::with(|s| s.ui.clear());
+    // No ui_elements call came first: the window itself is read for the name.
+    let name = "zz-no-such-control-zz";
+    let head = format!("No element named \"{name}\" in window \"");
+    // Two reads only: a window that is slow to read is read once per call.
+    let typing = json!({"action": "type_element", "args": {"text": "x", "name": name}});
+    for (tool, args) in [
+        ("click_element", json!({"name": name, "window_id": w.hwnd})),
+        ("gui_batch", json!({"window_id": w.hwnd, "steps": [typing]})),
+    ] {
+        let e = err(tool, args);
+        assert!(e.contains(&head) && e.contains(&format!("(window_id={})", w.hwnd)), "{tool}: {e}");
+    }
+    assert!(state::with(|s| s.ui.is_empty()), "looking for a name must not make a list");
+    assert_eq!(win::foreground(), before, "looking for a name must not change the foreground window");
+}
+
+#[test]
+fn live_batch_reports_its_last_step_in_full() {
+    let _g = serial();
+    let Some(w) = readable_window() else {
+        eprintln!("skipped: no visible window to read");
+        return;
+    };
+    let read = json!({"action": "read_window", "window_id": w.hwnd, "max_chars": 200});
+    let wait = json!({"action": "wait", "seconds": 0});
+    let alone = call("read_window", json!({"window_id": w.hwnd, "max_chars": 200})).unwrap();
+    // a closing read is what the batch shows for itself: its heading and what it read
+    let last = call("gui_batch", json!({"steps": [wait, read]})).unwrap();
+    let head = "Completed 2 step(s):\n1. wait: Waited 0 seconds\n2. read_window: Window \"";
+    assert!(last.starts_with(head), "{}", last.lines().take(3).collect::<Vec<_>>().join(" / "));
+    if alone.trim_end().lines().count() > 1 {
+        assert!(last.lines().count() > 3, "{} line(s)", last.lines().count());
+    }
+    // a read before the last step is one line, as every step was
+    let first = call("gui_batch", json!({"steps": [read, wait]})).unwrap();
+    assert!(first.starts_with("Completed 2 step(s):\n1. read_window: Window \""), "{}", first.lines().nth(1).unwrap_or(""));
+    assert_eq!(first.lines().count(), 3);
+    assert!(first.ends_with("\n2. wait: Waited 0 seconds"));
 }

@@ -29,6 +29,12 @@
   "autoHint": {
     "message": "在新對話送出第一則訊息時，自動在前面加上工具說明"
   },
+  "taskPrompt": {
+    "message": "任務模式也帶入工具說明"
+  },
+  "taskPromptHint": {
+    "message": "Gemini 的「任務」模式在 Google 雲端執行，看不到這台電腦。打開後，任務的第一則訊息也會加上工具說明，讓 Gemini 透過本機伺服器存取這台電腦。需同時勾選「新對話自動帶入工具說明」。"
+  },
   "notify": {
     "message": "回覆完成時通知"
   },
@@ -122,6 +128,9 @@
   "sendRetry": {
     "message": "訊息還留在輸入框，重新按傳送（第 {n}/{max} 次）"
   },
+  "sendWaiting": {
+    "message": "訊息還留在輸入框，Gemini 可能還在回覆；會繼續重試傳送，你也可以手動按傳送"
+  },
   "sendStuck": {
     "message": "訊息傳送不出去，還留在輸入框，請手動按傳送繼續"
   },
@@ -132,7 +141,7 @@
     "message": "Gemini 超過 {s} 秒沒有回應，已停止並重新要求"
   },
   "stallNudge": {
-    "message": "[GeminiForge] 上一則回覆卡住，沒有產生任何內容。請根據上面最新的結果繼續下一步。"
+    "message": "[gf_tool] 上一則回覆卡住，沒有產生任何內容。請根據上面最新的結果繼續下一步。"
   },
   "stallGiveUp": {
     "message": "Gemini 連續卡住沒有回覆，請查看頁面後手動送出訊息繼續"
@@ -146,8 +155,17 @@
   "replyResumed": {
     "message": "看似已結束的回覆，Gemini 又繼續寫了，重新跟進"
   },
+  "appRedirectText": {
+    "message": "[gf_tool] 本對話不要使用外部應用程式或連接器，已拒絕。請把你剛要做的步驟，照之前一樣用回覆裡的 gf_tool JSON 區塊重做。"
+  },
+  "appRedirectMax": {
+    "message": "Gemini 一直想用 GeminiForge 應用程式而不輸出工具區塊。請自己回應它的卡片，或請它改用 gf_tool 區塊。"
+  },
+  "appRedirect": {
+    "message": "Gemini 想改用 GeminiForge 應用程式而不輸出工具區塊，已拒絕並請它改用 gf_tool 區塊（{n}/{max}）"
+  },
   "blankNudge": {
-    "message": "[GeminiForge] 你上一則回覆是空白的，沒有任何內容。請根據上面最新的結果繼續下一步。"
+    "message": "[gf_tool] 你上一則回覆是空白的，沒有任何內容。請根據上面最新的結果繼續下一步。"
   },
   "blankGiveUp": {
     "message": "Gemini 連續回了空白回覆，請查看頁面後手動送出訊息繼續"
@@ -167,6 +185,18 @@
   "autoContinueHint": {
     "message": "Gemini 說這一則回覆的工具呼叫次數已達上限時，等 5 秒後自動回覆請它繼續；連續 10 次後會停下來通知你。按「停止」或在輸入框打字可取消。只根據 Gemini 回覆的文字判斷，偶爾可能誤判。每次繼續都算一則新訊息，會用掉用量。"
   },
+  "keepModel": {
+    "message": "模型被 Gemini 換掉時自動切回"
+  },
+  "keepModelHint": {
+    "message": "你選的模型流量過高時，Gemini 會改用其他模型回覆，並把模型選擇器留在那個模型上，之後的訊息也都會用它。勾選後，回覆結束時會把選擇器切回你原本選的模型與思考程度，並在紀錄裡說明。你自己在選擇器改的模型不受影響。取消勾選則只提醒你模型被換了。"
+  },
+  "newChatModel": {
+    "message": "新對話固定用我選的模型"
+  },
+  "newChatModelHint": {
+    "message": "Gemini 開新對話時，可能不是用你上次選的模型。勾選後，會依帳號記住你最後一次親手在模型選擇器選的模型與思考程度；新對話顯示的是別的模型時，一開就會切過去，並在紀錄裡說明。在任何對話改選別的模型，記住的就會跟著換。重新打開的舊對話和 Gem 不受影響。"
+  },
   "autoContinueSoon": {
     "message": "Gemini 已達單回合工具呼叫上限，{s} 秒後自動繼續（按停止取消）"
   },
@@ -177,7 +207,25 @@
     "message": "已連續自動繼續 {n} 次，先停下來。要繼續請自己回覆。"
   },
   "autoContinueText": {
-    "message": "[GeminiForge] 你上一則回覆因為單回合工具呼叫次數上限而中斷。請從中斷的地方接著做，已完成的步驟不要重做。"
+    "message": "[自動繼續] 你上一則回覆因為單回合工具呼叫次數上限而中斷。請從中斷的地方接著做，已完成的步驟不要重做。"
+  },
+  "modelChanged": {
+    "message": "Gemini 把模型從「{from}」換成「{to}」"
+  },
+  "modelRestoring": {
+    "message": "正在把模型切回「{model}」…"
+  },
+  "modelRestored": {
+    "message": "已把模型切回「{model}」"
+  },
+  "modelRestoreFailed": {
+    "message": "無法把模型切回「{model}」（目前是「{now}」），請自己在 Gemini 的模型選擇器選回來。"
+  },
+  "modelNewChat": {
+    "message": "新對話的模型是「{from}」，不是你選的「{to}」"
+  },
+  "modelRemembered": {
+    "message": "已記住模型「{model}」，新對話會用它"
   },
   "stopped": {
     "message": "已停止"
@@ -213,7 +261,7 @@
     "message": "已回傳結果（第 {n} 輪），等待 Gemini…"
   },
   "result": {
-    "message": "[GeminiForge 結果]"
+    "message": "[gf_tool 結果]"
   },
   "uploading": {
     "message": "上傳截圖中…"
@@ -228,7 +276,7 @@
     "message": "截圖上傳失敗：{detail}"
   },
   "next": {
-    "message": "請根據結果繼續下一步。任務完成就用文字總結，不要再輸出工具區塊。"
+    "message": "請根據結果繼續下一步，照之前一樣輸出 gf_tool JSON 區塊（不要呼叫任何外部應用程式）。任務完成就用文字總結，不要再輸出工具區塊。"
   },
   "noPrompt": {
     "message": "讀不到工具說明"

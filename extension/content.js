@@ -7,12 +7,16 @@
 
   // ------------------------------------------------------------ settings
   const READ_ONLY = new Set(["cd", "list_dir", "read_file", "read_files", "search", "find_files", "screenshot", "wait",
-    "wait_for", "job_status", "list_backups", "clipboard_get", "list_windows", "ui_elements", "read_window",
-    "ocr_window", "zoom"]);
+    "wait_for", "job_status", "list_backups", "clipboard_get", "list_windows", "inspect_window", "ui_elements",
+    "read_window", "ocr_window", "zoom"]);
   const MAX_AUTO_STEPS = 200;     // ask before continuing after this many rounds
   const MAX_AUTO_CONTINUES = 10;  // automatic "continue" messages in a row before stopping
   const CONTINUE_DELAY = 5;       // seconds to press Stop or start typing before one is sent
-  const STABLE_TICKS = 2;         // reply must stop changing for this many seconds
+  const TICK_MS = 400;            // how often the page is looked at
+  const ticks = (ms) => Math.ceil(ms / TICK_MS);
+  const STABLE_TICKS = ticks(2000);  // reply must stop changing for this long
+  const TOOL_TICKS = ticks(800);     // the same, for a reply whose tool blocks are all whole
+  const OPEN_TICKS = ticks(15000);   // the same, for a reply that breaks off inside a tool block
   // Gemini web stops calling MCP tools after some number in one reply and says
   // so in its own words, in the chat's language; it publishes no fixed wording.
   const TOOL_LIMIT = [
@@ -23,7 +27,9 @@
     /(?:도구|함수|MCP).{0,4}(?:호출|사용|실행).{0,10}(?:한도|제한|상한)/,
   ];
   const hitToolLimit = (text) => TOOL_LIMIT.some((re) => re.test(text));
-  const hasPrompt = (text) => /GeminiForge\s*(?:tool mode|tools\]|ツールモード|도구 모드|工具模式)/i.test(text);
+  const hasPrompt = (text) => /(?:GeminiForge\s*(?:tool mode|tools\]|ツールモード|도구 모드|工具模式)|(?:Local JSON tool mode|本機 JSON 工具模式|本地 JSON 工具模式|ローカル JSON ツールモード|로컬 JSON 도구 모드)\s*[（(]gf_tool[）)])/i.test(text);
+  const isToolMsg = (text) => /^\[(?:GeminiForge|gf_tool)\b/i.test(text);
+  const isOurMsg = (text) => isToolMsg(text) || /^\[(?:Auto-continue|自動繼續|自动继续|自動続行|자동 계속)\]/i.test(text);
   const MODES = ["manual", "readonly", "auto"];
   let language = geminiForgeLanguage(chrome.i18n.getUILanguage());
   let messages = {};
@@ -37,7 +43,7 @@
 
   // When to show desktop notifications, mapped to the label of each choice.
   const NOTIFY = { off: "notifyOff", away: "notifyAway", always: "notifyAlways" };
-  const state = { enabled: true, mode: "readonly", autoPrompt: true, autoContinue: true, notify: "away", busy: false, steps: 0, abort: false };
+  const state = { enabled: true, mode: "readonly", autoPrompt: true, taskPrompt: false, autoContinue: true, keepModel: true, newChatModel: true, notify: "away", busy: false, steps: 0, abort: false };
   let autoContinues = 0;           // automatic "continue" messages sent in a row
   let allowed = new Set();         // tools the user allowed for the current chat
   const seen = new WeakSet();
@@ -57,7 +63,7 @@
     render();
   }
 
-  const save = () => chrome.storage.local.set({ enabled: state.enabled, mode: state.mode, autoPrompt: state.autoPrompt, autoContinue: state.autoContinue, notify: state.notify });
+  const save = () => chrome.storage.local.set({ enabled: state.enabled, mode: state.mode, autoPrompt: state.autoPrompt, taskPrompt: state.taskPrompt, autoContinue: state.autoContinue, keepModel: state.keepModel, newChatModel: state.newChatModel, notify: state.notify });
 
   // ------------------------------------------------------------ utils
   // Chrome slows the timers of a hidden tab (another tab in front, or the window
@@ -119,8 +125,22 @@
   const editor = () => $("rich-textarea .ql-editor") || $('div[contenteditable="true"][role="textbox"]');
   const responses = () => $$("model-response");
   const stopButton = () =>
-    $$("button").find((b) => /停止|中止|중지|중단|stop/i.test(b.getAttribute("aria-label") || "") && b.offsetParent !== null);
-  const isGenerating = () => !!stopButton();
+    $$("button").find((b) => /停止|中止|중지|중단|stop/i.test(b.getAttribute("aria-label") || "") && b.offsetParent !== null) ||
+    $$(".send-button.stop button").find((b) => b.offsetParent !== null);
+  // Gemini does not always show its Stop button while it writes a reply, but
+  // the reply says so of itself (aria-busy) from its first moment to its last.
+  // That is not taken on trust for good, in case it is ever left set: not for
+  // a reply that was stopped, and not once the reply has shown no change for
+  // BUSY_TRUST_MS. A hidden tab (another tab in front, or the window minimised
+  // or covered by another program) gets BUSY_HIDDEN_MS only: with the user in
+  // another program, each finished reply was read only once BUSY_TRUST_MS had
+  // run out, so the mark is not believed to come off a reply nobody sees.
+  const BUSY_TRUST_MS = 300000;
+  const BUSY_HIDDEN_MS = 10000;
+  const halted = new WeakSet();
+  const selfBusy = (resp) => !!resp && !halted.has(resp) && !!$('message-content [aria-busy="true"], .markdown[aria-busy="true"]', resp);
+  const busyTrust = () => (document.hidden ? BUSY_HIDDEN_MS : BUSY_TRUST_MS);
+  const isGenerating = () => !!stopButton() || (selfBusy(responses().at(-1)) && Date.now() - replyMark.at < busyTrust());
 
   // gemini.google.com/usage lists each limit as an <li> holding a bold title,
   // "N% used" and a reset time. Its class names are generated, so only that
@@ -154,7 +174,7 @@
   }
 
   function sendButton() {
-    return $("button.send-button") || $('button[aria-label*="Send message"]') ||
+    return $("button.send-button") || $(".send-button.submit button") || $('button[aria-label*="Send message"]') ||
       $$("input-area-v2 button, input-container button").find((b) => /send|傳送|发送|送信|보내기|전송/i.test(b.getAttribute("aria-label") || ""));
   }
   function uploadMenuButton() {
@@ -210,7 +230,17 @@
     closeOverlays();
     const ok = await waitFor(() => $$("uploader-file-preview").length > before, 10000);
     if (!ok) throw new Error(t("missingImage"));
-    await sleep(1200); // let the upload finish
+    // Let the upload finish: no spinner on the preview and Send ready. When
+    // the page shows neither, the wait is as long as it always was.
+    await sleep(UPLOAD_MIN_MS);
+    await waitFor(uploaded, UPLOAD_MAX_MS - UPLOAD_MIN_MS, 80);
+  }
+  const UPLOAD_MIN_MS = 300;
+  const UPLOAD_MAX_MS = 1200;
+  function uploaded() {
+    if ($$("uploader-file-preview").some((p) => $('mat-progress-spinner, mat-spinner, [role="progressbar"]', p))) return false;
+    const b = sendButton();
+    return !!b && !b.disabled && b.getAttribute("aria-disabled") !== "true";
   }
 
   function consentDialogOpen() {
@@ -221,35 +251,87 @@
     $(".cdk-overlay-backdrop")?.click();
   }
 
+  // When the last change in Gemini's newest reply was: tick() notes it every
+  // TICK_MS. A reply that changed a moment ago counts as being written,
+  // whatever else the page shows.
+  const QUIET_MS = 3000;
+  let replyMark = { sig: "", at: 0 };
+  function noteProgress(now = Date.now()) {
+    const all = responses();
+    const last = all.at(-1);
+    // Both lengths: in a hidden tab only the markup grows (see written()).
+    const sig = all.length + "|" + (last?.innerText || "").length + "|" + (last?.textContent || "").length;
+    if (sig !== replyMark.sig) replyMark = { sig, at: now };
+    return sig;
+  }
+  const writing = () => isGenerating() || Date.now() - replyMark.at < QUIET_MS;
+
+  function clearEditor() {
+    const ed = editor();
+    if (!ed) return;
+    ed.focus();
+    const range = document.createRange();
+    range.selectNodeContents(ed);
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+    document.execCommand("delete");
+  }
+
   // Gemini can take a press on Send and leave the message in the editor, as
   // when it has not finished its own reply yet. Nothing then answers, and the
   // run would wait for good. So a press counts only once the message has left
-  // the editor or shows in the chat; until then Send is pressed again, and
-  // after a few tries the user is told.
+  // the editor or shows in the chat. Until then Send is pressed again: not
+  // while Gemini is writing, however long that takes, and a press that went
+  // into a reply still being written is not counted. After a few presses the
+  // user is told, and Send is still pressed now and then for some minutes,
+  // as Gemini can be busy with nothing on the page to show it.
   const SEND_TRIES = 3;
   const SEND_CHECK_MS = 5000;
+  const SEND_WAIT_MS = 30000;       // for a Send button that can be pressed
+  const SEND_SLOW_MS = 20000;       // between presses once the user was told
+  const SEND_GIVE_UP_MS = 600000;   // all in all
+  // The reply a message answers turned out to be unfinished.
+  class ReplyResumed extends Error {}
   const draftText = () => (editor()?.innerText || "").trim();
-  async function pressSend(stillCurrent = () => true) {
+  async function pressSend(stillCurrent = () => true, resumed = () => false) {
+    const start = Date.now();
     let left = () => false;
-    for (let tries = 1; ; tries++) {
+    let tries = 0;
+    let told = false;
+    for (;;) {
+      let idle = Date.now();
       const btn = await waitFor(() => {
         if (left()) return "left"; // the press before this one went through late
         if (!stillCurrent()) throw new Error(t("cancelSend"));
+        if (resumed()) throw new ReplyResumed();
+        if (Date.now() - start >= SEND_GIVE_UP_MS) return "stuck";
+        if (writing()) { idle = Date.now(); return null; }
         const b = sendButton();
-        return b && !isGenerating() && !b.disabled && b.getAttribute("aria-disabled") !== "true" ? b : null;
-      }, 30000, 250);
+        if (b && !b.disabled && b.getAttribute("aria-disabled") !== "true") return b;
+        return Date.now() - idle >= SEND_WAIT_MS ? "timeout" : null;
+      }, Infinity, 250);
       if (btn === "left") return;
-      if (!btn) throw new Error(t("sendTimeout"));
+      if (btn === "stuck") throw new Error(t("sendStuck"));
+      if (btn === "timeout") throw new Error(t("sendTimeout"));
+      await keepModel();
       const draft = draftText();
       const queries = $$("user-query").length;
       // Sending a new chat's first message moves it to its own address, which
       // can end stillCurrent: that is a message that left too.
       left = () => !stillCurrent() || draftText() !== draft || $$("user-query").length > queries;
-      if (tries > 1) log("⚠️ " + t("sendRetry", { n: tries, max: SEND_TRIES }));
+      tries++;
+      if (tries > 1 && !told) log("⚠️ " + t("sendRetry", { n: tries, max: SEND_TRIES }));
       live = true;
       btn.click();
-      if (await waitFor(left, SEND_CHECK_MS, 200)) return;
-      if (tries >= SEND_TRIES) throw new Error(t("sendStuck"));
+      if (await waitFor(left, told ? SEND_SLOW_MS : SEND_CHECK_MS, 200)) return;
+      if (writing()) { tries--; continue; }
+      if (tries >= SEND_TRIES && !told) {
+        told = true;
+        setStatus("sendWaiting", {}, true);
+        log("⚠️ " + t("sendWaiting"));
+        notify(t("sendWaiting"));
+      }
     }
   }
 
@@ -316,7 +398,7 @@
       }
       const isKey = /^"gf_tool"\s*:/.test(text.slice(idx, idx + 40));
       if (end === -1) {
-        if (isKey) bad.push(badBlock(text.slice(start), "the object is not closed (missing })"));
+        if (isKey) bad.push(badBlock(text.slice(start), "the object is not closed (missing })", true));
         idx = text.indexOf('"gf_tool"', idx + 9);
         continue;
       }
@@ -328,7 +410,7 @@
     }
     return found;
   }
-  const badBlock = (text, error) => ({ tool: text.match(/"gf_tool"\s*:\s*"([^"]*)"/)?.[1] || "gf_tool", text, error });
+  const badBlock = (text, error, open = false) => ({ tool: text.match(/"gf_tool"\s*:\s*"([^"]*)"/)?.[1] || "gf_tool", text, error, open });
   function normalize(obj) {
     const list = Array.isArray(obj) ? obj : [obj];
     return list.filter((o) => o && typeof o.gf_tool === "string").map((o) => {
@@ -340,13 +422,13 @@
     const body = $("message-content", resp) || resp;
     const calls = [];
     for (const code of $$("code", body)) {
-      const t = code.innerText;
+      const t = written(code);
       if (!t.includes("gf_tool")) continue;
       const whole = tryParse(t.trim());
       if (whole !== undefined) calls.push(...normalize(whole));
       else scanObjects(t, bad).forEach((o) => calls.push(...normalize(o)));
     }
-    if (!calls.length && !bad.length) scanObjects(body.innerText, bad).forEach((o) => calls.push(...normalize(o)));
+    if (!calls.length && !bad.length) scanObjects(written(body), bad).forEach((o) => calls.push(...normalize(o)));
     return calls; // repeats are kept on purpose (e.g. pressing the same key twice)
   }
 
@@ -371,8 +453,10 @@
       state.steps = 0;
       autoContinues = 0;
       blankRetries = 0;
+      appRedirects = 0;
       allowed = new Set();
       stall = { sig: "", since: 0, retries: 0, gaveUp: false };
+      model = newModel(); // each chat has its own model
       if (askResolve) {
         state.abort = true;
         answer("stop");
@@ -383,7 +467,7 @@
   // Gemini sometimes hangs on "responding" and never writes anything. During a
   // tool run, a reply that shows no change for this long is stopped and asked
   // for again; after a few tries in a row the user is told instead.
-  const STALL_MS = 120000;
+  const STALL_MS = 300000;
   const MAX_STALL_RETRIES = 2;
   let stall = { sig: "", since: 0, retries: 0, gaveUp: false };
   function stalled(sig, generating, now) {
@@ -413,12 +497,25 @@
     await sleep(400);
     await pressSend(stillCurrent);
   }
+  // Gemini puts a reply into the page and then shows it piece by piece, each
+  // piece when the one before has faded in. A hidden tab (see BUSY_HIDDEN_MS)
+  // is not drawn, so there the showing stops at the first piece: innerText
+  // has only that, and the rest waits in the markup until the user is back.
+  // So the markup is read when nothing is shown, or in a hidden tab more is
+  // written than shown.
+  const written = (node) => {
+    const shown = node?.innerText || "";
+    const all = node?.textContent || "";
+    return !shown || (document.hidden && all.length > shown.length) ? all : shown;
+  };
+  // All that is written into a reply, shown or not: it changes only when
+  // Gemini writes more, not when the user comes back and the rest is shown.
+  const markupText = (resp) => ($("message-content", resp) || resp).textContent || "";
   // A reply's own content. Every reply also holds a hidden "Gemini said" label
-  // for screen readers, which is no answer. A reply Gemini is not drawing has
-  // no innerText, so the text in its markup counts too.
+  // for screen readers, which is no answer.
   function replyText(resp) {
     const body = $("message-content", resp);
-    return body ? (body.innerText || body.textContent || "").trim() : withoutLabels(resp);
+    return body ? written(body).trim() : withoutLabels(resp);
   }
   function withoutLabels(resp) {
     let text = resp.innerText || "";
@@ -432,13 +529,13 @@
   // Gemini sometimes ends a reply with nothing in it. When GeminiForge sent
   // the message it answers, that message is followed up a few times;
   // otherwise, or after that, the user is told.
-  const BLANK_TICKS = 10;
+  const BLANK_TICKS = ticks(10000);
   const MAX_BLANK_RETRIES = 2;
   let blankRetries = 0;
   function sentByUs() {
     const q = $$("user-query").at(-1);
     const text = q ? queryText(q) : "";
-    return state.steps > 0 || autoContinues > 0 || blankRetries > 0 || /^\[GeminiForge/.test(text) || hasPrompt(text);
+    return state.steps > 0 || autoContinues > 0 || blankRetries > 0 || isOurMsg(text) || hasPrompt(text);
   }
   function onBlankReply(resp) {
     if (sentByUs() && blankRetries < MAX_BLANK_RETRIES) return exclusive(() => retryBlank(resp));
@@ -467,6 +564,328 @@
     await pressSend(() => !state.abort && sameConversation(chatUrl));
   }
 
+  // In the middle of a tool run, Gemini can turn to the GeminiForge MCP app of
+  // the same name instead of writing a gf_tool block, and then ask in a card
+  // of its own ("Continue" / "No thanks") whether it may use the app. The run
+  // then waits on that card for good. Its wording is Gemini's, in the chat's
+  // language. Only the card's No is ever pressed: the app stays the user's
+  // to allow.
+  const APP_DECLINE = /^(?:不用了[，,、]?\s*謝謝|不用了[，,、]?\s*谢谢|不用了|no,?\s*thanks|not now|いいえ(?:、?結構です)?|結構です|今はしない|아니요(?:,?\s*괜찮습니다)?|괜찮습니다)$/i;
+  const APP_ALLOW = /^(?:繼續|继续|continue|続行|続ける|계속(?:하기)?)$/i;
+  const MAX_APP_REDIRECTS = 2;
+  let appRedirects = 0;
+  function appConsent(resp) {
+    if (!resp) return null;
+    const turn = resp.closest?.(".conversation-container") || resp;
+    if (!/GeminiForge/i.test(turn.innerText || turn.textContent || "")) return null;
+    const label = (b) => (b.innerText || b.textContent || "").trim();
+    const buttons = $$("button", turn).filter((b) => b.offsetParent !== null);
+    const no = buttons.find((b) => APP_DECLINE.test(label(b)));
+    return no && buttons.some((b) => APP_ALLOW.test(label(b))) ? no : null;
+  }
+  // A chat whose first or latest message @-mentions the app is meant to use it.
+  const appChat = () => { const qs = $$("user-query"); return [qs[0], qs.at(-1)].some((q) => q && /@GeminiForge\b/i.test(queryText(q))); };
+  // A chat with the tool instructions or a GeminiForge message in it works
+  // through gf_tool blocks, so the card is turned down there even when it
+  // answers the user's own message ("OK, go on") rather than a tool result.
+  const toolChat = () => $$("user-query").some((q) => { const text = queryText(q); return hasPrompt(text) || isToolMsg(text); });
+  function onAppConsent(no) {
+    if (appRedirects < MAX_APP_REDIRECTS) return exclusive(() => backToJson(no));
+    appRedirects = 0;
+    state.steps = 0;
+    live = false;
+    setStatus("appRedirectMax", {}, true);
+    log("⚠️ " + t("appRedirectMax"));
+    notify(t("appRedirectMax"));
+  }
+  const APP_WAIT_MS = 4000;
+  const APP_BUSY_MS = 15000;
+  const bodyText = (resp) => { const body = $("message-content", resp); return body ? written(body).trim() : ""; };
+  async function backToJson(no) {
+    const chatUrl = location.href;
+    const last = responses().at(-1);
+    const count = responses().length;
+    const before = bodyText(last);
+    appRedirects++;
+    setStatus("appRedirect", { n: appRedirects, max: MAX_APP_REDIRECTS });
+    log("↩️ " + t("appRedirect", { n: appRedirects, max: MAX_APP_REDIRECTS }));
+    no.click();
+    // Turned down, Gemini may carry on of itself; wait for real reply text or a
+    // new response, ignoring the card's own buttons -> "Declined" DOM change.
+    const carriedOn = () => responses().length !== count || bodyText(responses().at(-1)) !== before;
+    const stopped = () => state.abort || !sameConversation(chatUrl);
+    await waitFor(() => carriedOn() || stopped(), APP_WAIT_MS, 200);
+    if (!carriedOn() && !stopped() && isGenerating()) {
+      await waitFor(() => carriedOn() || stopped() || !isGenerating(), APP_BUSY_MS, 250);
+    }
+    if (carriedOn() || (!stopped() && isGenerating())) {
+      const rec = last && track.get(last);
+      if (rec) rec.ended = null;
+      live = true;
+      return;
+    }
+    if (stopped() || draftText()) {
+      appRedirects = 0;
+      return setStatus(state.abort ? "stopped" : "idle");
+    }
+    insertText(t("appRedirectText"));
+    await sleep(400);
+    await pressSend(() => !state.abort && sameConversation(chatUrl));
+  }
+
+  // ------------------------------------------------------------ model
+  // The mode picker beside Send shows the chosen model and, when one is set,
+  // its thinking level ("Neon", "Hydrogen 高"). When that model is too busy,
+  // Gemini answers with another one and leaves the picker on it, so the rest
+  // of a run goes to a model the user did not choose. A change that comes
+  // while a reply is awaited, with no press at the picker, is taken to be
+  // Gemini's: the user is told, and once the reply is over the picker is put
+  // back. Any other change is the user's choice, or a chat that has its own.
+  // A new chat is another matter: Gemini may start it on a model of its own
+  // choosing, whatever the user chose last. So the model the user last chose
+  // by hand is remembered, and a new chat that shows another one is put on it.
+  const MODEL_TOUCH_MS = 5000;   // a change this soon after a press at the picker is the user's
+  const MODEL_TICKS = 2;         // ticks a change must last, as the picker is drawn again now and then
+  const MODEL_SETTLE_MS = 500;   // for the picker to show a new choice in full
+  // A press on the picker's menu is lost now and then, most of all when the
+  // menu has only just opened, so one that changes nothing is made again.
+  const MODEL_PRESSES = 3;
+  const MODEL_PRESS_MS = 1200;
+  // And the menu can take no press at all for some seconds, as when a model
+  // is chosen for the first time since the page was opened. So a picker that
+  // could not be put back is tried again a little later, before the user is told.
+  const MODEL_TRIES = 2;
+  const MODEL_RETRY_MS = 8000;
+  const modeButton = () => $('[data-test-id="bard-mode-menu-button"]') || $("bard-mode-switcher button[aria-haspopup]");
+  const tidy = (s) => (s || "").replace(/\s+/g, " ").trim();
+  function pickedModel() {
+    const b = modeButton();
+    if (!b) return null;
+    const name = tidy($(".picker-primary-text", b)?.textContent);
+    if (name) return { name, level: tidy($(".picker-secondary-text", b)?.textContent) };
+    const all = tidy(b.innerText || b.textContent);
+    return all ? { name: all, level: "" } : null;
+  }
+  const modelName = (m) => (m.level ? m.name + " " + m.level : m.name);
+  const sameModel = (a, b) => a.name === b.name && a.level === b.level;
+  // wanted: the user's choice. lost: what Gemini changed it to, until it is
+  // put back. tries, retryAt: goes at putting it back so far, and when the
+  // next may be. failed: a change that could not be undone, so it is left.
+  // at: the number of replies when the picker was last put back. shown: what
+  // the picker showed at the last look. opening: the model to put back is the
+  // user's own for new chats, not one this chat had. fresh: ticks a new chat
+  // has shown another model than that one.
+  const newModel = () => ({ wanted: null, lost: null, odd: 0, touched: 0, switching: false, tries: 0, retryAt: 0, failed: "", at: -1, shown: null, opening: false, fresh: 0 });
+  let model = newModel();
+  for (const type of ["click", "keydown"]) {
+    document.addEventListener(type, (e) => {
+      if (e.isTrusted && e.target.closest?.('bard-mode-switcher, [data-test-id="gem-mode-menu"], [role="menuitemradio"]')) model.touched = Date.now();
+    }, true);
+  }
+  // The model the user last chose by hand, for each account (accounts do not
+  // all have the same models): what a new chat of that account starts on.
+  let preferred = {};
+  const preferredModel = () => preferred[accountIndex()] || null;
+  function prefer(m) {
+    const was = preferredModel();
+    if (was && sameModel(was, m)) return;
+    preferred = { ...preferred, [accountIndex()]: { name: m.name, level: m.level } };
+    chrome.storage.local.set({ preferredModel: preferred });
+    if (state.newChatModel) log("📌 " + t("modelRemembered", { model: modelName(m) }));
+  }
+  // A chat with nothing in it yet, at the address new chats have. A Gem's is left as its maker set it.
+  const freshChat = () => /\/app\/?$/.test(location.pathname) && !$$("user-query").length && !responses().length;
+  function watchModel() {
+    if (model.switching) return;
+    const now = state.enabled ? pickedModel() : null;
+    if (!now) { model.odd = 0; model.fresh = 0; return; }
+    const touched = Date.now() - model.touched < MODEL_TOUCH_MS;
+    if (touched && model.shown && !sameModel(now, model.shown)) prefer(now);
+    model.shown = now;
+    const settle = () => { model.wanted = now; model.lost = null; model.odd = 0; model.tries = 0; model.failed = ""; model.opening = false; };
+    const mine = state.newChatModel ? preferredModel() : null;
+    if (mine && !touched && !model.lost && !sameModel(now, mine) && model.failed !== modelName(now) && freshChat()) {
+      if (++model.fresh < MODEL_TICKS) return;
+      model.fresh = 0;
+      log("⚠️ " + t("modelNewChat", { from: modelName(now), to: modelName(mine) }));
+      Object.assign(model, { wanted: mine, lost: now, opening: true, odd: 0, tries: 0, retryAt: 0 });
+      return;
+    }
+    model.fresh = 0;
+    if (!model.wanted || sameModel(now, model.wanted)) return settle();
+    if (model.lost && !(model.opening ? state.newChatModel : state.keepModel)) return settle(); // turned off while one waited to be put back
+    const known = (!!model.lost && sameModel(now, model.lost)) || model.failed === modelName(now);
+    if (touched || (!known && !live && !isGenerating())) return settle();
+    if (known || ++model.odd < MODEL_TICKS) return;
+    model.odd = 0;
+    const change = t("modelChanged", { from: modelName(model.wanted), to: modelName(now) });
+    log("⚠️ " + change);
+    if (state.keepModel) { model.lost = now; model.tries = 0; model.retryAt = 0; return; }
+    notify(change);
+    settle();
+  }
+  // The picker's menu is Gemini's own (gem-menu, not a Material menu): it
+  // opens beside the picker, its models are radio items that show a purpose
+  // and a name ("深入分析" / "4 Neon"), and the thinking levels are in a
+  // submenu. Escape closes it only when it is sent to the menu itself.
+  const menuOf = (trigger) => {
+    const m = document.getElementById(trigger.getAttribute("aria-controls") || "");
+    return m && $('[role="menuitemradio"]', m) ? m : null;
+  };
+  const expanded = (trigger) => trigger.getAttribute("aria-expanded") === "true";
+  async function openModeMenu() {
+    const b = modeButton();
+    if (!b || b.disabled || b.getAttribute("aria-disabled") === "true") return null;
+    const open = () => (expanded(b) ? menuOf(b) : null);
+    for (let n = 0; n < MODEL_PRESSES && !open(); n++) {
+      if (!expanded(b)) {
+        await waitFor(() => !menuOf(b), 1000, 50); // a menu that is closing is still there, and takes no press
+        b.click();
+      }
+      await waitFor(open, MODEL_PRESS_MS, 100);
+    }
+    return open();
+  }
+  async function closeModeMenu() {
+    const b = modeButton();
+    const open = () => !!b && expanded(b);
+    if (!open()) return;
+    (menuOf(b) || b).dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", keyCode: 27, bubbles: true }));
+    if (!(await waitFor(() => !open(), 600, 50))) b.click();
+  }
+  const leafTexts = (node) => $$("*", node).filter((e) => !e.children.length).map((e) => tidy(e.textContent)).filter(Boolean);
+  // The picker shows the name alone ("Neon"); the menu may put more in front of it ("4 Neon").
+  function modeItem(menu, name) {
+    const items = $$('[role="menuitemradio"]', menu).filter((i) => i.closest('[role="menu"]') === menu)
+      .map((item) => ({ item, texts: leafTexts(item) }));
+    const by = (fits) => items.find((i) => i.texts.some(fits))?.item;
+    return by((x) => x === name) || by((x) => x.endsWith(" " + name)) || null;
+  }
+  const usable = (item) => !!item && item.getAttribute("aria-disabled") !== "true";
+  // A choice closes the menu, so the menu is opened for each one.
+  async function pressItem(find, changed) {
+    for (let n = 0; n < MODEL_PRESSES; n++) {
+      const item = await find();
+      if (!usable(item)) return false;
+      item.click();
+      if (await waitFor(changed, MODEL_PRESS_MS, 100)) {
+        await waitFor(() => { const b = modeButton(); return !b || !expanded(b); }, 1000, 50);
+        await sleep(MODEL_SETTLE_MS);
+        return true;
+      }
+    }
+    return false;
+  }
+  async function levelItems() {
+    for (let n = 0; n < MODEL_PRESSES; n++) {
+      const menu = await openModeMenu();
+      const more = menu && ($('[role="menuitem"][value="thinking_level"]', menu) || $('[role="menuitem"][aria-haspopup="true"]', menu));
+      if (!usable(more)) return [];
+      if (!expanded(more)) more.click();
+      const levels = await waitFor(() => (expanded(more) ? menuOf(more) : null), MODEL_PRESS_MS, 100);
+      if (levels) return $$('[role="menuitemradio"]', levels);
+    }
+    return [];
+  }
+  // Presses one thinking level; true when the picker then shows another level than before.
+  async function pressLevel(pick) {
+    const before = pickedModel()?.level;
+    return pressItem(async () => pick(await levelItems()), () => pickedModel()?.level !== before);
+  }
+  async function pickLevel(want) {
+    const shown = pickedModel()?.level;
+    if (shown === want) return true;
+    const named = (level) => (items) => items.find((i) => leafTexts(i).includes(level));
+    if (want) return (await pressLevel(named(want))) && pickedModel()?.level === want;
+    // The picker shows no level for one of them (the lowest, when this was
+    // written), and that is the one the user had. The menu does not say
+    // which it is, so each is tried.
+    const count = (await levelItems()).length;
+    for (let i = 0; i < count; i++) {
+      await pressLevel((items) => (items[i]?.getAttribute("aria-checked") === "true" ? null : items[i]));
+      if (pickedModel()?.level === "") return true;
+    }
+    if (count) await pressLevel(named(shown)); // none of them: as it was found
+    return false;
+  }
+  async function pickModel(want) {
+    const named = () => pickedModel()?.name === want.name;
+    if (!named() && !(await pressItem(async () => { const menu = await openModeMenu(); return menu && modeItem(menu, want.name); }, named))) return false;
+    return pickLevel(want.level);
+  }
+  async function restoreModel() {
+    if (model.switching) return;
+    const want = model.wanted;
+    const from = pickedModel();
+    if (!want || !from || sameModel(from, want)) { model.lost = null; model.opening = false; return; }
+    const opening = model.opening;
+    const replies = responses().length;
+    // Changed again with no reply in between: Gemini will not have it, so it is left.
+    const fought = model.at === replies;
+    let now = from;
+    // The menu takes the focus, and gives it to the picker when it closes:
+    // a user who was typing a message gets the caret back where it was.
+    const ed = editor();
+    const typing = !!ed && ed.contains(document.activeElement);
+    const sel = typing ? window.getSelection() : null;
+    const caret = sel?.rangeCount ? sel.getRangeAt(0).cloneRange() : null;
+    model.switching = true;
+    try {
+      if (!fought) {
+        setStatus("modelRestoring", { model: modelName(want) });
+        await pickModel(want);
+        await closeModeMenu();
+        await sleep(MODEL_SETTLE_MS);
+        now = pickedModel() || from;
+      }
+    } catch (e) {
+      log("⚠️ " + e.message);
+    } finally {
+      model.switching = false;
+      model.odd = 0;
+      model.shown = pickedModel() || model.shown;
+      if (typing && ed.isConnected && !ed.contains(document.activeElement)) {
+        ed.focus();
+        if (caret) { sel.removeAllRanges(); sel.addRange(caret); }
+      }
+    }
+    const last = fought || ++model.tries >= MODEL_TRIES;
+    // On the last go, a model that showed no level is back whatever level it shows now.
+    if (now.name === want.name && (now.level === want.level || (!want.level && last))) {
+      model.wanted = now;
+      model.lost = null;
+      model.opening = false;
+      model.tries = 0;
+      model.failed = "";
+      model.at = replies;
+      log("↩️ " + t("modelRestored", { model: modelName(now) }));
+      return setStatus("modelRestored", { model: modelName(now) });
+    }
+    if (!last) {
+      model.lost = now;
+      model.retryAt = Date.now() + MODEL_RETRY_MS;
+      return;
+    }
+    model.lost = null;
+    model.opening = false;
+    model.tries = 0;
+    model.failed = modelName(now);
+    const values = { model: modelName(want), now: modelName(now) };
+    setStatus("modelRestoreFailed", values, true);
+    log("⚠️ " + t("modelRestoreFailed", values));
+    // Not for a new chat: one whose model Gemini will not give would say so at every new chat.
+    if (!opening) notify(t("modelRestoreFailed", values));
+  }
+  // Before a message of GeminiForge's own is sent, with no waiting for a
+  // tick. A picker that cannot be put back does not hold the message up: the
+  // user has been told.
+  async function keepModel() {
+    while (model.lost && !model.switching) {
+      await restoreModel();
+      if (model.lost) await sleep(MODEL_RETRY_MS / 4);
+    }
+  }
+
   // One piece of work at a time; a failure is shown, logged and notified.
   async function exclusive(work) {
     state.busy = true;
@@ -485,12 +904,17 @@
 
   async function tick() {
     checkUrl();
+    const progress = noteProgress();
+    watchModel();
+    // A new chat is put on the user's model at once, before a first message can go to another.
+    if (model.opening && model.lost && state.enabled && !state.busy && !isGenerating() && Date.now() >= model.retryAt) return exclusive(restoreModel);
     if (Date.now() < ignoreUntil) { markAllSeen(); return; }
     if (isGenerating()) live = true;
     if (!state.enabled || state.busy) return;
     const last = responses().at(-1);
-    const progress = responses().length + "|" + (last?.innerText || "").length;
-    if (stalled(progress, state.steps > 0 && isGenerating(), Date.now())) return exclusive(recoverStall);
+    // Only with a Stop button to press: a reply that is busy without one is left to finish.
+    if (stalled(progress, state.steps > 0 && !!stopButton(), Date.now())) return exclusive(recoverStall);
+    if (model.lost && !isGenerating() && Date.now() >= model.retryAt) return exclusive(restoreModel);
     if (!last || seen.has(last)) return;
 
     const text = replyText(last);
@@ -499,7 +923,7 @@
     // of a reply, so a reply that looked finished without a tool block is
     // still watched: when more is written into it, it is a live reply again.
     if (rec.ended) {
-      if (text === rec.ended.text) return;
+      if (markupText(last) === rec.ended.markup) return;
       live = true;
       if (!state.steps) state.steps = rec.ended.steps;
       rec.ended = null;
@@ -515,7 +939,9 @@
       if (live && !rec.blank) { rec.blank = true; return onBlankReply(last); }
       return;
     }
-    if (rec.stable < STABLE_TICKS) return;
+    // A reply whose tool blocks are all whole is acted on sooner.
+    const whole = text.includes("gf_tool") && (() => { const b = []; return extractCalls(last, b).length > 0 && !b.length; })();
+    if (rec.stable < (whole ? TOOL_TICKS : STABLE_TICKS)) return;
 
     if (!live) { seen.add(last); return; }   // it was already in the chat
     stall.retries = 0;
@@ -524,14 +950,21 @@
     // reply's position is part of the signature.
     const sig = hash(location.pathname + "|" + responses().indexOf(last) + "|" + text);
     if (handled.has(sig)) { seen.add(last); return; }
+    const bad = [];
+    const calls = extractCalls(last, bad);
+    // A block that just breaks off is most often a reply Gemini is still
+    // writing with its Stop button gone, so that one is given longer.
+    if (bad.some((b) => b.open) && rec.stable < OPEN_TICKS) return setStatus("generating");
     handled.add(sig);
     blankRetries = 0;
 
-    const bad = [];
-    const calls = extractCalls(last, bad);
+    if (calls.length) appRedirects = 0;
     if (!calls.length && !bad.length) {
       // Not marked as seen: see rec.ended above.
-      rec.ended = { text, steps: state.steps };
+      rec.ended = { markup: markupText(last), steps: state.steps };
+      const no = (state.steps || toolChat()) && !appChat() ? appConsent(last) : null;
+      if (no) return onAppConsent(no);
+      appRedirects = 0; // a reply that ends on its own starts the count again
       refreshUsage(false); // a finished reply used some of the limit
       if (state.autoContinue && hitToolLimit(text) && !askedAboutLimit()) {
         if (autoContinues < MAX_AUTO_CONTINUES) return exclusive(continueAfterLimit);
@@ -552,7 +985,7 @@
       return;
     }
     seen.add(last);
-    await exclusive(() => runCalls(calls, bad));
+    await exclusive(() => runCalls(calls, bad, { resp: last, sig, markup: markupText(last) }));
   }
 
   // A user who asks about the limit gets an answer that names it; that answer
@@ -560,7 +993,7 @@
   function askedAboutLimit() {
     const q = $$("user-query").at(-1);
     const text = q ? queryText(q) : "";
-    return !/^\[GeminiForge/.test(text) && hitToolLimit(text);
+    return !isOurMsg(text) && hitToolLimit(text);
   }
   // Gemini stopped at its tool call limit for one reply. After a few seconds
   // in which Stop, typing or a new message cancels it, ask it to carry on.
@@ -587,7 +1020,7 @@
     log("▶️ " + t("autoContinued", { n: autoContinues, max: MAX_AUTO_CONTINUES }));
   }
 
-  async function runCalls(calls, bad = []) {
+  async function runCalls(calls, bad = [], from = null) {
     const chatUrl = location.href;
     state.abort = false;
     if (state.steps >= MAX_AUTO_STEPS) {
@@ -624,13 +1057,27 @@
       log(`${r.ok ? "✅" : "⚠️"} ${call.tool} ${short(call.args)}`);
     }
     if (state.abort || !sameConversation(chatUrl)) { setStatus("stopped"); return; }
-    await reply(results, chatUrl);
+    // Nothing was run for an unreadable block. So when Gemini turns out to be
+    // still writing that reply, the complaint about it is taken back, and the
+    // reply is read again once it is whole.
+    const resumed = bad.length && from ? () => markupText(from.resp) !== from.markup : undefined;
+    try {
+      await reply(results, chatUrl, resumed);
+    } catch (e) {
+      if (!(e instanceof ReplyResumed)) throw e;
+      seen.delete(from.resp);
+      handled.delete(from.sig);
+      live = true;
+      log("↻ " + t("replyResumed"));
+      return setStatus("generating");
+    }
     state.steps++;
     setStatus("returned", { n: state.steps });
   }
 
-  async function reply(results, chatUrl = location.href) {
+  async function reply(results, chatUrl = location.href, resumed = () => false) {
     const stillCurrent = () => !state.abort && sameConversation(chatUrl);
+    if (draftText()) resumed = () => false; // the editor holds text of the user's: it is not emptied
     let text = t("result") + "\n";
     let shotNote = "";
     for (const [i, r] of results.entries()) {
@@ -654,10 +1101,16 @@
     }
     if (!stillCurrent()) throw new Error(t("cancelSend"));
     text += shotNote + "\n\n" + t("next");
+    if (resumed()) throw new ReplyResumed();
     insertText(text);
-    await sleep(400);
+    await sleep(120);
     if (!stillCurrent()) throw new Error(t("cancelSend"));
-    await pressSend(stillCurrent);
+    try {
+      await pressSend(stillCurrent, resumed);
+    } catch (e) {
+      if (e instanceof ReplyResumed) clearEditor();
+      throw e;
+    }
   }
 
   const short = (a) => { const s = JSON.stringify(a); return s.length > 80 ? s.slice(0, 80) + "…" : s; };
@@ -675,7 +1128,8 @@
   }
 
   let bypassSend = false;
-  // Gemini's native Tasks starter shares /app and the chat editor.
+  // Gemini's native Tasks starter shares /app and the chat editor. A task is
+  // left alone unless the user turned on taskPrompt.
   const taskStarter = (ed) => /^(說明要執行的任務|说明要执行的任务|(?:実行する)?タスクを(?:説明|入力)|(?:수행할 )?작업을 (?:설명|입력)|describe (?:a |the |your )?task\b)/i.test(
     ed?.getAttribute("data-placeholder")?.trim() || "");
   function shouldInject() {
@@ -683,7 +1137,7 @@
     if (location.pathname.includes("/gem/")) return false; // a Gem carries its own instructions
     if ($$("user-query").length || responses().length) return false; // not a new chat
     const ed = editor();
-    if (taskStarter(ed)) return false;
+    if (taskStarter(ed) && !state.taskPrompt) return false;
     const text = ed ? ed.innerText : "";
     // A message that @-mentions the GeminiForge MCP app already has real tools.
     if (/@GeminiForge\b/i.test(text)) return false;
@@ -692,7 +1146,7 @@
   async function injectAndSend() {
     const originalEditor = editor();
     const originalUrl = location.href;
-    const sameChat = () => editor() === originalEditor && location.href === originalUrl && !taskStarter(originalEditor);
+    const sameChat = () => editor() === originalEditor && location.href === originalUrl && (state.taskPrompt || !taskStarter(originalEditor));
     try {
       const p = await loadPrompt();
       if (!sameChat()) return;
@@ -723,6 +1177,8 @@
   }, true);
   document.addEventListener("click", (e) => {
     const btn = e.target.closest && e.target.closest("button");
+    // A press on Stop, the user's or recoverStall's: that reply is over.
+    if (btn && btn === stopButton() && responses().length) halted.add(responses().at(-1));
     if (!btn || btn !== sendButton()) return;
     if (shouldInject()) holdSend(e);
     else live = true;
@@ -783,7 +1239,10 @@
       </div>
       <div class="st" data-msg="modeNote"></div>
       <label data-tip="autoHint"><input type="checkbox" id="ap"><span data-msg="autoPrompt"></span></label>
+      <label data-tip="taskPromptHint"><input type="checkbox" id="atp"><span data-msg="taskPrompt"></span></label>
       <label data-tip="autoContinueHint"><input type="checkbox" id="acn"><span data-msg="autoContinue"></span></label>
+      <label data-tip="keepModelHint"><input type="checkbox" id="km"><span data-msg="keepModel"></span></label>
+      <label data-tip="newChatModelHint"><input type="checkbox" id="ncm"><span data-msg="newChatModel"></span></label>
       <div class="row">
         <label data-tip="notifyHint"><span data-msg="notify"></span><select id="nt"></select></label>
         <button id="ntest" data-msg="notifyTest"></button>
@@ -840,7 +1299,10 @@
     el("language").value = language;
     el("en").checked = state.enabled;
     el("ap").checked = state.autoPrompt;
+    el("atp").checked = state.taskPrompt;
     el("acn").checked = state.autoContinue;
+    el("km").checked = state.keepModel;
+    el("ncm").checked = state.newChatModel;
     el("nt").value = state.notify;
     el("mode").value = state.mode;
     el("st").textContent = t(status.key, status.values);
@@ -944,7 +1406,10 @@
   el("en").onchange = (e) => { state.enabled = e.target.checked; save(); setStatus(state.enabled ? "idle" : "disabled"); };
   el("mode").onchange = (e) => { state.mode = e.target.value; save(); };
   el("ap").onchange = (e) => { state.autoPrompt = e.target.checked; save(); };
+  el("atp").onchange = (e) => { state.taskPrompt = e.target.checked; save(); };
   el("acn").onchange = (e) => { state.autoContinue = e.target.checked; save(); };
+  el("km").onchange = (e) => { state.keepModel = e.target.checked; save(); };
+  el("ncm").onchange = (e) => { state.newChatModel = e.target.checked; save(); };
   el("nt").onchange = (e) => { state.notify = e.target.value; save(); };
   el("ntest").onclick = async () => {
     const r = await sendNotice(t("notifyReply"), t("notifyTestBody"));
@@ -992,17 +1457,22 @@
 
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area === "local" && changes.usage) showUsage(changes.usage.newValue);
+    if (area === "local" && changes.preferredModel) preferred = changes.preferredModel.newValue || {};
     if (area === "local" && changes.language) {
       applyLanguage(geminiForgeLanguage(changes.language.newValue || chrome.i18n.getUILanguage()));
       health();
     }
   });
-  const settingKeys = ["enabled", "mode", "autoPrompt", "autoContinue", "notify", "language", "usage"];
+  const settingKeys = ["enabled", "mode", "autoPrompt", "taskPrompt", "autoContinue", "keepModel", "newChatModel", "preferredModel", "notify", "language", "usage"];
   const settingsReady = chrome.storage.local.get(settingKeys).then(async v => {
     showUsage(v.usage);
     if (typeof v.enabled === "boolean") state.enabled = v.enabled;
     if (typeof v.autoPrompt === "boolean") state.autoPrompt = v.autoPrompt;
+    if (typeof v.taskPrompt === "boolean") state.taskPrompt = v.taskPrompt;
     if (typeof v.autoContinue === "boolean") state.autoContinue = v.autoContinue;
+    if (typeof v.keepModel === "boolean") state.keepModel = v.keepModel;
+    if (typeof v.newChatModel === "boolean") state.newChatModel = v.newChatModel;
+    if (v.preferredModel && typeof v.preferredModel === "object") preferred = v.preferredModel;
     if (Object.hasOwn(NOTIFY, v.notify)) state.notify = v.notify;
     else if (typeof v.notify === "boolean") state.notify = v.notify ? "away" : "off"; // the old on/off checkbox
     if (MODES.includes(v.mode)) state.mode = v.mode;
@@ -1016,10 +1486,10 @@
   else settingsReady.then(() => {
     refreshUsage(false);
   });
-  // Not setInterval: sleep() keeps the one-second pace while the tab is hidden.
+  // Not setInterval: sleep() keeps the pace while the tab is hidden.
   (async () => {
     for (;;) {
-      await sleep(1000);
+      await sleep(TICK_MS);
       tick().catch((e) => console.error("[GeminiForge]", e));
     }
   })();

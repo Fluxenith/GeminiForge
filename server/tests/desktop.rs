@@ -236,6 +236,25 @@ fn live_ocr_reads_generated_text() {
 }
 
 #[test]
+fn live_batch_takes_a_screenshot_only_when_a_step_or_the_call_asks() {
+    let _g = serial();
+    // waits and reads say in text what happened: nothing is captured for them
+    let (text, image) = call_full("gui_batch", json!({"steps": [{"action": "wait", "seconds": 0}]})).unwrap();
+    assert_eq!(text, "Completed 1 step(s):\n1. wait: Waited 0 seconds");
+    assert!(image.is_none());
+    // asked for by the call, or by a step for itself
+    let (text, image) = call_full("gui_batch", json!({"screenshot": true, "steps": [{"action": "wait", "seconds": 0}]})).unwrap();
+    assert!(text.starts_with("Completed 1 step(s):\n1. wait: Waited 0 seconds\nMonitor "), "{text}");
+    assert!(is_jpeg(&image.unwrap()));
+    let (_, image) = call_full("gui_batch", json!({"steps": [{"action": "wait", "args": {"seconds": 0, "screenshot": true}}]})).unwrap();
+    assert!(is_jpeg(&image.unwrap()));
+    // and the call can turn down what a step asked for
+    let (_, image) =
+        call_full("gui_batch", json!({"screenshot": false, "steps": [{"action": "wait", "seconds": 0, "screenshot": true}]})).unwrap();
+    assert!(image.is_none());
+}
+
+#[test]
 fn batch_tool_list_is_the_gui_subset() {
     for name in ui_tools::BATCH_GUI_TOOLS {
         assert!(geminiforge::tools::find(name).is_some(), "{name}");
@@ -248,15 +267,24 @@ fn batch_tool_list_is_the_gui_subset() {
 #[test]
 fn fast_wait_before_the_screenshot_never_exceeds_the_fixed_wait() {
     let _g = serial();
-    let before = geminiforge::gui_tools::screen_marks();
+    let before = geminiforge::gui_tools::screen_marks(None);
     let started = std::time::Instant::now();
     geminiforge::gui_tools::settle_screen(&before, None, None, 0.4);
     let took = started.elapsed().as_secs_f64();
     assert!(took < 0.4 + 0.35, "{took}");
-    // a window-only screenshot keeps the fixed wait
+    // a window-only screenshot of a window not read before keeps the fixed wait
     let started = std::time::Instant::now();
     geminiforge::gui_tools::settle_screen(&before, None, Some(1), 0.2);
     assert!(started.elapsed().as_secs_f64() >= 0.19);
+    // a window read before the action: the wait never runs much past its limit
+    let hwnd = geminiforge::win::foreground();
+    if hwnd != 0 {
+        let before = geminiforge::gui_tools::screen_marks(Some(hwnd));
+        let started = std::time::Instant::now();
+        geminiforge::gui_tools::settle_screen(&before, None, Some(hwnd), 0.3);
+        let took = started.elapsed().as_secs_f64();
+        assert!(took < 0.3 + 0.5, "{took}");
+    }
 }
 
 #[test]

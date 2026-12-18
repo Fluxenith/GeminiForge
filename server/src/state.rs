@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const VERSION: &str = "1.3.2";
+pub const VERSION: &str = "1.4.0";
 pub const HOST: &str = "127.0.0.1";
 /// The operating system, as Gemini is told about it.
 pub const OS_NAME: &str = if cfg!(windows) {
@@ -152,6 +152,9 @@ pub struct State {
     pub shot_hwnd: Option<isize>,
     pub shot_capture_id: Option<String>,
     pub shot_time: f64,
+    /// last requested screenshot max width and grid setting
+    pub shot_max_width: u32,
+    pub shot_grid: bool,
     /// element id -> element from the last ui_elements
     pub ui: BTreeMap<i64, UiInfo>,
     /// mark id -> OCR line metadata from the last ocr_window
@@ -191,6 +194,8 @@ fn cell() -> &'static Mutex<State> {
             shot_hwnd: None,
             shot_capture_id: None,
             shot_time: 0.0,
+            shot_max_width: SHOT_MAX_WIDTH,
+            shot_grid: true,
             ui: BTreeMap::new(),
             ocr: BTreeMap::new(),
             ocr_meta: None,

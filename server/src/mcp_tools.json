@@ -37,7 +37,7 @@
  },
  {
   "name": "read_file",
-  "description": "Read a text file with line numbers. Read large files in parts with offset/limit.",
+  "description": "Read a text file with line numbers. Read large files in parts with offset/limit. For source code and Markdown: outline=true lists the functions, classes and types (or headings) with their lines instead of the text, and symbol=\"name\" (or \"Parent::name\") returns just that one, whole. Use them instead of search plus guessed line ranges.",
   "inputSchema": {
    "properties": {
     "path": {
@@ -50,6 +50,13 @@
     "limit": {
      "default": 400,
      "type": "integer"
+    },
+    "symbol": {
+     "type": "string"
+    },
+    "outline": {
+     "default": false,
+     "type": "boolean"
     }
    },
    "required": [
@@ -82,7 +89,7 @@
  },
  {
   "name": "write_file",
-  "description": "Create or overwrite a whole file (UTF-8). Use edit_file for small changes. The original is backed up first.",
+  "description": "Create or overwrite a whole file (UTF-8). Use edit_file for small changes. The original is backed up first. verify and rollback_on_fail work as in edit_file.",
   "inputSchema": {
    "properties": {
     "path": {
@@ -90,6 +97,13 @@
     },
     "content": {
      "type": "string"
+    },
+    "verify": {
+     "type": "string"
+    },
+    "rollback_on_fail": {
+     "default": true,
+     "type": "boolean"
     }
    },
    "required": [
@@ -101,7 +115,7 @@
  },
  {
   "name": "edit_file",
-  "description": "Replace text in a file that exactly matches old (including spaces and indentation) with new. Check the content with read_file first. The original is backed up first.",
+  "description": "Replace text in a file that exactly matches old (including spaces and indentation) with new. Check the content with read_file first. The original is backed up first. verify=\"command\" (the project's tests or build) runs that command in the current folder right after the change and returns its result; if it fails, the file is put back as it was. That is edit, test and undo in one call; rollback_on_fail=false keeps a change that failed.",
   "inputSchema": {
    "properties": {
     "path": {
@@ -116,6 +130,13 @@
     "replace_all": {
      "default": false,
      "type": "boolean"
+    },
+    "verify": {
+     "type": "string"
+    },
+    "rollback_on_fail": {
+     "default": true,
+     "type": "boolean"
     }
    },
    "required": [
@@ -128,7 +149,7 @@
  },
  {
   "name": "edit_files",
-  "description": "Make several edit_file replacements in one call, in one file or several: edits is a list of {path, old, new, replace_all?}. Edits to the same file apply in order. All edits are checked first; if any old text is not found (or not unique without replace_all), no file is changed. Each changed file is backed up once.",
+  "description": "Make several edit_file replacements in one call, in one file or several: edits is a list of {path, old, new, replace_all?}. Edits to the same file apply in order. All edits are checked first; if any old text is not found (or not unique without replace_all), no file is changed. Each changed file is backed up once. verify and rollback_on_fail work as in edit_file, for all the files together.",
   "inputSchema": {
    "properties": {
     "edits": {
@@ -156,6 +177,13 @@
       "type": "object"
      },
      "type": "array"
+    },
+    "verify": {
+     "type": "string"
+    },
+    "rollback_on_fail": {
+     "default": true,
+     "type": "boolean"
     }
    },
    "required": [
@@ -212,7 +240,7 @@
  },
  {
   "name": "run",
-  "description": "Run a command in Windows PowerShell and return its output. Use the dedicated tools to list folders, find files, search or read files instead of run. timeout is the total limit (default 120 s, max 900). If it is still running after 40 s, it replies early with a job id and keeps running in the background; get the result with job_status.",
+  "description": "Run a command in Windows PowerShell and return its output. Use the dedicated tools to list folders, find files, search or read files instead of run. timeout is the total limit (default 120 s, max 900). If it is still running after 40 s, it replies early with a job id and keeps running in the background; get the result with job_status. Output over 8,000 characters is shortened: runs of passing-test, progress and repeated lines are counted instead of shown, and the errors and the end are kept. compact=true shortens any output (for tests and builds), compact=false returns it as it is.",
   "inputSchema": {
    "properties": {
     "command": {
@@ -224,6 +252,9 @@
     "timeout": {
      "default": 120,
      "type": "integer"
+    },
+    "compact": {
+     "type": "boolean"
     }
    },
    "required": [
@@ -252,7 +283,7 @@
  },
  {
   "name": "job_status",
-  "description": "Check a background job from run: with id, returns its status and output, waiting up to seconds (max 40) for it to finish; without id, lists all jobs.",
+  "description": "Check a background job from run: with id, returns its status and output, waiting up to seconds (max 40) for it to finish; without id, lists all jobs. compact works as in run.",
   "inputSchema": {
    "properties": {
     "id": {
@@ -261,6 +292,9 @@
     "seconds": {
      "default": 0,
      "type": "number"
+    },
+    "compact": {
+     "type": "boolean"
     }
    },
    "type": "object"
@@ -283,14 +317,14 @@
  },
  {
   "name": "open",
-  "description": "Open a file, folder, URL or app with its default program (e.g. calc, notepad).",
+  "description": "Open a file, folder, URL or app with its default program (e.g. calc, notepad). On Windows it then reports the window in front, its focused control and text; no screenshot unless screenshot=true.",
   "inputSchema": {
    "properties": {
     "target": {
      "type": "string"
     },
     "screenshot": {
-     "default": true,
+     "default": false,
      "type": "boolean"
     }
    },
@@ -316,6 +350,9 @@
      "type": "string"
     },
     "window_id": {
+     "type": "integer"
+    },
+    "max_width": {
      "type": "integer"
     }
    },
@@ -358,6 +395,9 @@
     },
     "capture_id": {
      "type": "string"
+    },
+    "settle_ms": {
+     "type": "integer"
     },
     "screenshot": {
      "default": true,
@@ -473,7 +513,7 @@
  },
  {
   "name": "type",
-  "description": "Type text at the current keyboard focus (any language). Pass window_id to focus that window first; enter=true presses Enter at the end; restore_focus=true restores the previous window afterwards.",
+  "description": "Type text at the current keyboard focus (any language). Pass window_id to focus that window first; enter=true presses Enter at the end; restore_focus=true restores the previous window afterwards. Reports the window in front, its focused control and value, and what changed in its text; no screenshot unless screenshot=true.",
   "inputSchema": {
    "properties": {
     "text": {
@@ -491,7 +531,7 @@
      "type": "boolean"
     },
     "screenshot": {
-     "default": true,
+     "default": false,
      "type": "boolean"
     }
    },
@@ -503,7 +543,7 @@
  },
  {
   "name": "key",
-  "description": "Press a key or combination, e.g. enter, ctrl+c, alt+tab, win+r. Pass window_id to focus that window first; restore_focus=true restores the previous window afterwards.",
+  "description": "Press a key or combination, e.g. enter, ctrl+c, alt+tab, win+r. Pass window_id to focus that window first; restore_focus=true restores the previous window afterwards. Reports the window in front (a dialog the key opened, for example), its focused control and value, and what changed in its text; no screenshot unless screenshot=true.",
   "inputSchema": {
    "properties": {
     "keys": {
@@ -517,7 +557,7 @@
      "type": "boolean"
     },
     "screenshot": {
-     "default": true,
+     "default": false,
      "type": "boolean"
     }
    },
@@ -529,7 +569,7 @@
  },
  {
   "name": "scroll",
-  "description": "Scroll a window or inner web container: give amount (positive = up, negative = down) or percent (0-100) to jump directly. Optional window_id focuses the target window and finds its scrollable container; optional screenshot coordinates x, y target a specific area. Automatically falls back to UIA scrolling when mouse wheel leaves the container unmoved, and reports scroll %.",
+  "description": "Scroll a window or inner web container: give amount (positive = up, negative = down) or percent (0-100) to jump directly. Optional window_id focuses the target window and finds its scrollable container; optional screenshot coordinates x, y target a specific area. Automatically falls back to UIA scrolling when mouse wheel leaves the container unmoved, and reports scroll % and the window's text and what changed; no screenshot unless screenshot=true.",
   "inputSchema": {
    "properties": {
     "amount": {
@@ -548,7 +588,7 @@
      "type": "number"
     },
     "screenshot": {
-     "default": true,
+     "default": false,
      "type": "boolean"
     }
    },
@@ -601,7 +641,7 @@
  },
  {
   "name": "focus_window",
-  "description": "Switch to a window exactly by window_id, or by title (exact match preferred). Stops if the window cannot be focused.",
+  "description": "Switch to a window exactly by window_id, or by title (exact match preferred). Stops if the window cannot be focused. Reports its window_id, focused control and text; no screenshot unless screenshot=true.",
   "inputSchema": {
    "properties": {
     "title": {
@@ -611,7 +651,33 @@
      "type": "integer"
     },
     "screenshot": {
-     "default": true,
+     "default": false,
+     "type": "boolean"
+    }
+   },
+   "type": "object"
+  }
+ },
+ {
+  "name": "inspect_window",
+  "description": "A first look at an unfamiliar window in one call: its clickable controls (ids for click_element, as ui_elements gives them) and visible text, from the page alone in a browser. With fewer than 3 controls the window is read with OCR as well (marks for click_text, as ocr_window gives them); when OCR finds fewer than 2 texts too, a screenshot of the window is attached. Use it instead of ui_elements, ocr_window and screenshot in separate turns.",
+  "inputSchema": {
+   "properties": {
+    "window": {
+     "type": "string"
+    },
+    "window_id": {
+     "type": "integer"
+    },
+    "filter": {
+     "type": "string"
+    },
+    "max": {
+     "default": 80,
+     "type": "integer"
+    },
+    "include_offscreen": {
+     "default": false,
      "type": "boolean"
     }
    },
@@ -681,7 +747,7 @@
  },
  {
   "name": "click_element",
-  "description": "Click an element listed by ui_elements. Prefer name (copied exactly from the list) over the id. Automatically scrolls offscreen elements into view when possible. Buttons are triggered directly (no mouse movement, works with background windows), and the window's text + diff are returned. restore_focus=true restores the previous window if mouse fallback is needed.",
+  "description": "Click a button, link or other control by name (preferred) or by its id from ui_elements. A name that is not in the last ui_elements list is looked for in the window itself (window_id, or the listed window), by its whole name, so a control whose name you already know needs no ui_elements call first: click_element {name, window_id}. If no control or several controls have the name, nothing is clicked and the error says what the window has. Automatically scrolls offscreen elements into view when possible. Buttons are triggered directly (no mouse movement, works with background windows), and the window's text + diff are returned, so no screenshot is attached (pass screenshot=true for one). restore_focus=true restores the previous window if mouse fallback is needed.",
   "inputSchema": {
    "properties": {
     "id": {
@@ -706,7 +772,7 @@
      "type": "boolean"
     },
     "screenshot": {
-     "default": true,
+     "default": false,
      "type": "boolean"
     }
    },
@@ -715,7 +781,7 @@
  },
  {
   "name": "click_elements",
-  "description": "Click 1-16 buttons from names in order, all in the window given by window_id. Names must come from the latest ui_elements. Review the whole sequence first; it stops at the first failure and reports how many steps finished. Example for Calculator: names=[\"Clear\",\"One\",\"Two\",\"Multiply by\",\"Three\",\"Equals\"].",
+  "description": "Click 1-16 buttons from names in order, all in the window given by window_id. Names work as in click_element (from the latest ui_elements, or the whole name of a control in the window) and are all looked up before the first click, so every button must already be there. Review the whole sequence first; it stops at the first failure and reports how many steps finished. Returns the window's text + diff after the last click and attaches no screenshot (pass screenshot=true for one). Example for Calculator: names=[\"Clear\",\"One\",\"Two\",\"Multiply by\",\"Three\",\"Equals\"].",
   "inputSchema": {
    "properties": {
     "window_id": {
@@ -728,7 +794,7 @@
      "type": "array"
     },
     "screenshot": {
-     "default": true,
+     "default": false,
      "type": "boolean"
     }
    },
@@ -741,7 +807,7 @@
  },
  {
   "name": "type_element",
-  "description": "Focus an observed input box from ui_elements, optionally clear existing text (clear=true), type text in one call (enter=true submits), and read back the resulting value. restore_focus=true restores the previous window and cursor afterwards.",
+  "description": "Focus an input box by its id from ui_elements or by name (as in click_element: a name you already know works with window_id, without a ui_elements call; of a box and a button with the same name, the box is taken), optionally clear existing text (clear=true), type text in one call (enter=true submits), and read back the resulting value, so no screenshot is attached (pass screenshot=true for one). restore_focus=true restores the previous window and cursor afterwards.",
   "inputSchema": {
    "properties": {
     "text": {
@@ -769,7 +835,7 @@
      "type": "boolean"
     },
     "screenshot": {
-     "default": true,
+     "default": false,
      "type": "boolean"
     }
    },
@@ -781,7 +847,7 @@
  },
  {
   "name": "ocr_window",
-  "description": "Capture a single window cleanly (even when covered) and run fast native Windows OCR. Returns numbered Set-of-Mark text blocks [1], [2], ... with capture_id (valid 60s) and an annotated image (set overlay=false for text-only). Ideal for games, emulators, canvas, and custom-drawn apps.",
+  "description": "Capture a single window cleanly (even when covered) and run fast native Windows OCR. Returns numbered text blocks [1], [2], ... with capture_id (valid 60s) in text-only mode by default (pass overlay=true to attach an annotated Set-of-Mark image). Ideal for games, emulators, canvas, and custom-drawn apps.",
   "inputSchema": {
    "properties": {
     "window": {
@@ -794,7 +860,7 @@
      "type": "string"
     },
     "overlay": {
-     "default": true,
+     "default": false,
      "type": "boolean"
     },
     "max": {
@@ -807,7 +873,7 @@
  },
  {
   "name": "click_text",
-  "description": "Click OCR-detected text by mark id (from ocr_window) or substring text (auto-OCRs the window if needed). Supports background=true (no mouse movement), cursor_jump=true (brief cursor jump, window not activated; for games that ignore background clicks), restore_focus=true (flash-switch and restore), and capture_id fail-closed staleness checks (60s TTL).",
+  "description": "Click OCR-detected text by mark id (from ocr_window) or substring text (auto-OCRs the window if needed). Supports background=true (no mouse movement), cursor_jump=true (brief cursor jump, window not activated; for games that ignore background clicks), restore_focus=true (flash-switch and restore), and capture_id fail-closed staleness checks (60s TTL). Afterwards it reports the window read again with OCR, with new marks and capture_id; no screenshot unless screenshot=true.",
   "inputSchema": {
    "properties": {
     "text": {
@@ -843,7 +909,7 @@
      "type": "string"
     },
     "screenshot": {
-     "default": true,
+     "default": false,
      "type": "boolean"
     }
    },
@@ -889,7 +955,7 @@
  },
  {
   "name": "gui_batch",
-  "description": "Execute 1-16 GUI steps in one turn (click_element, type_element, click_text, click, key, type, scroll, wait, wait_for, focus_window, ui_elements, ocr_window, read_window). Each step is {\"action\": \"...\", \"args\": {...}} (or flat keys). Stops on first failure; restore_focus=true restores the previous window once after the entire batch.",
+  "description": "Execute 1-16 GUI steps in one turn (click_element, type_element, click_text, click, key, type, scroll, wait, wait_for, focus_window, inspect_window, ui_elements, ocr_window, read_window). Each step is {\"action\": \"...\", \"args\": {...}} (or flat keys). Stops on first failure. Every step is reported in one line and the last step in full, so end with inspect_window, read_window or ui_elements to get the result as text. A screenshot is attached only when a step would attach one on its own (click, double_click, right_click), unless screenshot says otherwise; restore_focus=true restores the previous window once after the entire batch.",
   "inputSchema": {
    "properties": {
     "steps": {
@@ -906,8 +972,16 @@
      "default": false,
      "type": "boolean"
     },
+    "stop_on_change": {
+     "type": "number"
+    },
+    "step_delay_ms": {
+     "type": "integer"
+    },
+    "settle_ms": {
+     "type": "integer"
+    },
     "screenshot": {
-     "default": true,
      "type": "boolean"
     }
    },

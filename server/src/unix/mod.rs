@@ -22,8 +22,8 @@ pub mod popup;
 
 pub mod ui_tools {
     not_here!(
-        t_scroll, t_ui_elements, t_read_window, t_click_element, t_click_elements, t_type_element, t_wait_for,
-        t_gui_batch,
+        t_scroll, t_inspect_window, t_ui_elements, t_read_window, t_click_element, t_click_elements, t_type_element,
+        t_wait_for, t_gui_batch,
     );
 }
 

@@ -403,6 +403,11 @@ impl Ctx {
         live_opt(unsafe { self.auto.ElementFromPoint(POINT { x, y }) })
     }
 
+    /// `auto.GetFocusedElement()`
+    pub fn focused_element(&self) -> W<Option<Ctl>> {
+        live_opt(unsafe { self.auto.GetFocusedElement() })
+    }
+
     /// `control.GetParentControl()`
     pub fn parent(&self, c: &Ctl) -> W<Option<Ctl>> {
         live_opt(unsafe { self.walker.GetParentElement(&c.el) })

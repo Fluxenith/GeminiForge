@@ -799,42 +799,207 @@ fn refind(ctx: &Rc<Ctx>, info: &UiInfo, tree: Option<&Tree>) -> Res<Option<Ctl>>
     Ok(best.map(|(c, _)| c.live()))
 }
 
-fn ui_info(id: Option<&Value>, name: Option<&Value>, window_id: Option<&Value>) -> Res<(i64, UiInfo)> {
-    let mut id: Option<Value> = id.filter(|v| !v.is_null()).cloned();
+/// A clickable, named control met while reading a window for a name.
+#[derive(Debug, Clone, PartialEq)]
+struct Seen {
+    ctype: &'static str,
+    name: String,
+    offscreen: bool,
+    enabled: bool,
+    x: i32,
+    y: i32,
+}
+
+/// One read of a window made to find controls by name, kept for the call so
+/// that several names cost one read and the click can start from the same read.
+struct WindowRead {
+    hwnd: isize,
+    title: String,
+    pid: u32,
+    seen: Vec<Seen>,
+    tree: Option<Tree>,
+}
+
+/// Why a name did not single out one control in a window.
+#[derive(Debug, PartialEq)]
+enum Miss {
+    /// nothing has the name; these are the names to offer instead
+    Absent(Vec<String>),
+    /// these controls all have it
+    Several(Vec<String>),
+}
+
+fn kind_of(ctype: &str) -> &str {
+    ctype.strip_suffix("Control").unwrap_or(ctype)
+}
+
+/// Keep the hits that pass `test` when some do; a test nothing passes changes nothing.
+fn narrow<T>(hits: &mut Vec<T>, test: impl Fn(&T) -> bool) {
+    if hits.len() > 1 && hits.iter().any(&test) {
+        hits.retain(|h| test(h));
+    }
+}
+
+/// The one control in a window read that `wanted` names. The whole name has to
+/// match (letter case aside): nobody has looked at this list, so part of a name
+/// is not taken for it. Of several with the name, the one that is on screen,
+/// enabled and of a preferred kind wins.
+fn pick_seen<'a>(seen: &'a [Seen], wanted: &str, prefer: &[&str]) -> Result<&'a Seen, Miss> {
+    let wanted = py::clean_one_line(wanted);
+    let lower = wanted.to_lowercase();
+    let mut hits: Vec<&Seen> = seen.iter().filter(|s| s.name == wanted).collect();
+    if hits.is_empty() {
+        hits = seen.iter().filter(|s| s.name.to_lowercase() == lower).collect();
+    }
+    narrow(&mut hits, |s| !s.offscreen);
+    narrow(&mut hits, |s| s.enabled);
+    narrow(&mut hits, |s| prefer.contains(&s.ctype));
+    let show = |s: &Seen| format!("{} \"{}\"", kind_of(s.ctype), py::prefix(&s.name, 40));
+    match hits.len() {
+        1 => Ok(hits[0]),
+        0 => {
+            // Names that hold the wanted one come first; without any, what the window has.
+            let mut offer: Vec<String> = Vec::new();
+            let near = seen.iter().filter(|s| !lower.is_empty() && s.name.to_lowercase().contains(&lower));
+            for s in near.chain(seen.iter().filter(|s| !s.offscreen)) {
+                let line = show(s);
+                if !offer.contains(&line) {
+                    offer.push(line);
+                }
+                if offer.len() >= 12 {
+                    break;
+                }
+            }
+            Err(Miss::Absent(offer))
+        }
+        _ => Err(Miss::Several(hits.iter().take(8).map(|s| show(s)).collect())),
+    }
+}
+
+/// Read every clickable, named control of a window, as ui_elements would list them.
+fn read_controls(ctx: &Rc<Ctx>, hwnd: isize) -> Res<WindowRead> {
+    let (root, hwnd, title) = resolve_ui_target(ctx, None, Some(&json!(hwnd as i64)))?;
+    let see = |c: &Ctl| -> Option<Seen> {
+        let ctype = c.type_name().ok()?;
+        if !CLICKABLE.contains(&ctype) {
+            return None;
+        }
+        let name = py::clean_one_line(&c.name().ok()?);
+        if name.is_empty() {
+            return None;
+        }
+        let offscreen = c.is_offscreen().ok()?;
+        let r = c.rect().ok()?;
+        let has_area = r.width() > 0 && r.height() > 0;
+        if !offscreen && !has_area {
+            return None;
+        }
+        let (x, y) = if has_area { (r.xcenter(), r.ycenter()) } else { (0, 0) };
+        Some(Seen { ctype, name, offscreen, enabled: c.is_enabled().ok()?, x, y })
+    };
+    let tree = ctx.snapshot(&root, false, UI_WALK_DEPTH);
+    let seen: Vec<Seen> = match &tree {
+        Some(tree) => tree.iter().take(UI_WALK_LIMIT).filter_map(|(c, _)| see(c)).collect(),
+        None => {
+            let deadline = now() + 10.0;
+            let walk = ctx.walk_live(&root, false, UI_WALK_DEPTH).take(UI_WALK_LIMIT);
+            walk.take_while(|_| now() <= deadline).filter_map(|(c, _)| see(&c)).collect()
+        }
+    };
+    Ok(WindowRead { hwnd, title, pid: win::window_process_id(hwnd), seen, tree })
+}
+
+/// The control a click or a typing call is aimed at: its number in the last
+/// ui_elements list (None for one found by reading the window) and where it is.
+///
+/// A name is looked for in this order, and the first place that has it decides:
+/// the list by whole name, the window itself by whole name, the list by part of
+/// the name. The window is `window_id`, or the listed window without one, so a
+/// control whose name is already known needs no ui_elements call first. `read`
+/// holds the window read between the names of one call.
+fn ui_info(
+    id: Option<&Value>, name: Option<&Value>, window_id: Option<&Value>, prefer: &[&str],
+    read: &mut Option<WindowRead>,
+) -> Res<(Option<i64>, UiInfo)> {
+    let pinned: Option<isize> = match window_id.filter(|v| !v.is_null()) {
+        Some(wid) => Some(py::int(wid)? as isize),
+        None => None,
+    };
     if let Some(name) = name.filter(|v| !v.is_null()) {
         // Matching by name avoids the model mixing up id numbers.
         let wanted = py::py_str(name);
-        let items: Vec<(i64, UiInfo)> = state::with(|s| {
-            s.ui.iter().filter(|(_, v)| CLICKABLE.contains(&v.ctype.as_str())).map(|(i, v)| (*i, v.clone())).collect()
+        let (listed, items): (Option<isize>, Vec<(i64, UiInfo)>) = state::with(|s| {
+            let clickable = s.ui.iter().filter(|(_, v)| CLICKABLE.contains(&v.ctype.as_str()));
+            let in_window = clickable.filter(|(_, v)| pinned.is_none_or(|hwnd| v.hwnd == hwnd));
+            (s.ui.values().next().map(|v| v.hwnd), in_window.map(|(i, v)| (*i, v.clone())).collect())
         });
-        let mut hits: Vec<&(i64, UiInfo)> = items.iter().filter(|(_, v)| v.name == wanted).collect();
-        if hits.is_empty() {
-            hits = items.iter().filter(|(_, v)| v.name.contains(&wanted)).collect();
+        let one_of = |mut hits: Vec<&(i64, UiInfo)>| -> Res<Option<(Option<i64>, UiInfo)>> {
+            narrow(&mut hits, |(_, v)| prefer.contains(&v.ctype.as_str()));
+            if hits.len() > 1 {
+                let names: Vec<String> =
+                    hits.iter().take(8).map(|(i, v)| format!("[{i}]{}", py::prefix(&v.name, 20))).collect();
+                return Err(Error::tool(format!(
+                    "\"{wanted}\" matches several elements: {}. Use a fuller name or the id.",
+                    names.join(", ")
+                )));
+            }
+            Ok(hits.first().map(|(i, v)| (Some(*i), v.clone())))
+        };
+        if let Some(hit) = one_of(items.iter().filter(|(_, v)| v.name == wanted).collect())? {
+            return Ok(hit);
         }
-        if hits.is_empty() {
-            return Err(Error::tool(format!("No element named \"{wanted}\" in the last ui_elements result.")));
-        }
-        if hits.len() > 1 {
-            let names: Vec<String> =
-                hits.iter().take(8).map(|(i, v)| format!("[{i}]{}", py::prefix(&v.name, 20))).collect();
+        let Some(hwnd) = pinned.or(listed) else {
             return Err(Error::tool(format!(
-                "\"{wanted}\" matches several elements: {}. Use a fuller name or the id.",
-                names.join(", ")
+                "No element named \"{wanted}\": pass window_id to look for it in that window, or run ui_elements first."
             )));
+        };
+        if read.as_ref().is_none_or(|r| r.hwnd != hwnd) {
+            *read = Some(read_controls(&uia::ctx()?, hwnd)?);
         }
-        id = Some(json!(hits[0].0));
+        let Some(r) = read.as_ref() else { return Err(Error::tool("The window could not be read.")) };
+        let place = format!("window \"{}\" (window_id={})", py::prefix(&r.title, 40), r.hwnd);
+        let offer = match pick_seen(&r.seen, &wanted, prefer) {
+            Ok(s) => {
+                let info = UiInfo {
+                    hwnd: r.hwnd,
+                    title: r.title.clone(),
+                    pid: r.pid,
+                    ctype: s.ctype.to_string(),
+                    name: s.name.clone(),
+                    x: s.x,
+                    y: s.y,
+                };
+                return Ok((None, info));
+            }
+            Err(Miss::Several(same)) => {
+                return Err(Error::tool(format!(
+                    "\"{wanted}\" names several elements in {place}: {}. Nothing was clicked; run ui_elements {{window_id, filter}} and use the id.",
+                    same.join(", ")
+                )));
+            }
+            Err(Miss::Absent(offer)) => offer,
+        };
+        if let Some(hit) = one_of(items.iter().filter(|(_, v)| v.name.contains(&wanted)).collect())? {
+            return Ok(hit);
+        }
+        return Err(Error::tool(if offer.is_empty() {
+            format!("No element named \"{wanted}\" in {place}; it lists no named controls. Try read_window or ocr_window.")
+        } else {
+            format!(
+                "No element named \"{wanted}\" in {place}. Nothing was clicked. It has: {}. Use one of these names in full, or run ui_elements for the whole list.",
+                offer.join(", ")
+            )
+        }));
     }
-    let Some(id) = id else { return Err(Error::tool("Provide id or name")) };
-    let key = py::int(&id)?;
+    let Some(id) = id.filter(|v| !v.is_null()) else { return Err(Error::tool("Provide id or name")) };
+    let key = py::int(id)?;
     let Some(info) = state::with(|s| s.ui.get(&key).cloned()) else {
-        return Err(Error::tool(format!("No element with id {}; run ui_elements first.", py::py_str(&id))));
+        return Err(Error::tool(format!("No element with id {}; run ui_elements first.", py::py_str(id))));
     };
-    if let Some(wid) = window_id.filter(|v| !v.is_null()) {
-        if info.hwnd != py::int(wid)? as isize {
-            return Err(Error::tool("The element is not in the given window_id; run ui_elements again."));
-        }
+    if pinned.is_some_and(|hwnd| info.hwnd != hwnd) {
+        return Err(Error::tool("The element is not in the given window_id; run ui_elements again."));
     }
-    Ok((key, info))
+    Ok((Some(key), info))
 }
 
 fn validate(info: &UiInfo) -> Res<String> {
@@ -887,13 +1052,14 @@ fn format_text_diff(before: &[String], after: &[String], limit: usize) -> String
     parts.join(" ; ")
 }
 
-fn label_of(id: i64, info: &UiInfo, title: &str) -> String {
-    format!(
-        "[{id}] \"{}\" (window \"{}\", window_id={})",
-        py::prefix(&info.name, 40),
-        py::prefix(title, 40),
-        info.hwnd
-    )
+/// How a result names its element: by its list number, or by its kind when it
+/// was found by name in the window and so has no number.
+fn label_of(id: Option<i64>, info: &UiInfo, title: &str) -> String {
+    let (name, title) = (py::prefix(&info.name, 40), py::prefix(title, 40));
+    match id {
+        Some(id) => format!("[{id}] \"{name}\" (window \"{title}\", window_id={})", info.hwnd),
+        None => format!("\"{name}\" ({}, window \"{title}\", window_id={})", kind_of(&info.ctype), info.hwnd),
+    }
 }
 
 /// The listed element if it can be used right now (scrolled into view when needed).
@@ -910,25 +1076,24 @@ fn usable(ctx: &Rc<Ctx>, info: &UiInfo, tree: Option<&Tree>) -> Res<Option<Ctl>>
 
 const GONE: &str = "The element is gone, hidden or disabled; run ui_elements again. Old coordinates were not clicked.";
 
-/// Click one listed element. Returns (message, the window's controls as read
-/// after the click); a click sequence hands that read to its next step as tree.
+/// Click one element. Returns (message, the window's controls as read after
+/// the click); a click sequence hands that read to its next step as tree.
 fn click_element(
-    id: Option<&Value>, name: Option<&Value>, button: &Value, clicks: &Value, window_id: Option<&Value>,
-    restore_focus: bool, tree: Option<Tree>,
+    id: Option<i64>, info: &UiInfo, button: &Value, clicks: &Value, restore_focus: bool, tree: Option<Tree>,
 ) -> Res<(String, Option<Tree>)> {
-    let (id, info) = ui_info(id, name, window_id)?;
-    let title = validate(&info)?;
+    let title = validate(info)?;
     let ctx = uia::ctx()?;
-    let label = label_of(id, &info, &title);
+    let label = label_of(id, info, &title);
     let mut tree = tree;
     let mut c: Option<Ctl> = None;
     if tree.is_some() {
-        // Read just after the previous click; if the window moved on since, read it again.
-        c = usable(&ctx, &info, tree.as_ref()).unwrap_or(None);
+        // Read just before (after the previous click, or to find the name); if
+        // the window moved on since, read it again.
+        c = usable(&ctx, info, tree.as_ref()).unwrap_or(None);
     }
     if c.is_none() {
         tree = window_tree(&ctx, info.hwnd); // the texts and the element come from the same moment
-        c = usable(&ctx, &info, tree.as_ref())?;
+        c = usable(&ctx, info, tree.as_ref())?;
     }
     let Some(c) = c else { return Err(Error::tool(GONE)) };
     let before_texts = window_texts(&ctx, info.hwnd, 12, tree.as_ref()).unwrap_or_default();
@@ -951,7 +1116,7 @@ fn click_element(
         None => {
             // Fall back to a real mouse click, with the element's window in front first.
             with_restore_focus(restore_focus, Some(info.hwnd), || {
-                let (mx, my) = activate_and_refind(&ctx, &info, "The target window lost focus; click stopped.")?;
+                let (mx, my) = activate_and_refind(&ctx, info, "The target window lost focus; click stopped.")?;
                 input::click(mx, my, py::int(clicks)?, 0.08, &py::py_str(button))
             })?;
             let suffix = if restore_focus { " (restored previous window)" } else { "" };
@@ -980,24 +1145,27 @@ fn click_element(
 }
 
 pub fn t_click_element(a: &Args) -> Res<ToolOut> {
+    let mut read = None;
+    let (id, info) = ui_info(a.get("id"), a.get("name"), a.get("window_id"), &[], &mut read)?;
     let (text, _) = click_element(
-        a.get("id"),
-        a.get("name"),
+        id,
+        &info,
         &a.or("button", json!("left")),
         &a.or("clicks", json!(1)),
-        a.get("window_id"),
         a.truthy("restore_focus", false),
-        None,
+        read.and_then(|r| r.tree),
     )?;
     Ok(text.into())
 }
 
 pub fn t_type_element(a: &Args) -> Res<ToolOut> {
-    let (id, info) = ui_info(a.get("id"), a.get("name"), a.get("window_id"))?;
+    let mut read = None;
+    // A search box and its button often share a name: typing means the box.
+    let (id, info) = ui_info(a.get("id"), a.get("name"), a.get("window_id"), VALUE_CONTROLS, &mut read)?;
     let title = validate(&info)?;
     let ctx = uia::ctx()?;
     let label = label_of(id, &info, &title);
-    if usable(&ctx, &info, None)?.is_none() {
+    if usable(&ctx, &info, read.as_ref().and_then(|r| r.tree.as_ref()))?.is_none() {
         return Err(Error::tool(GONE));
     }
     let text = py::py_str(a.req("text"));
@@ -1024,7 +1192,18 @@ pub fn t_type_element(a: &Args) -> Res<ToolOut> {
     sleep(0.25);
     let mut val_note = String::new();
     if let Ok(Some(c2)) = refind(&ctx, &info, None) {
-        let (val, is_pw) = control_value_info(&c2, 300, true);
+        let (mut val, is_pw) = control_value_info(&c2, 300, true);
+        // A box that reports its value, and reports none after text was typed
+        // into it: the text did not get in (a read-only box, a window that
+        // takes no input from here). Enter may have sent the text off, so it
+        // is left out; a slow box gets one more look before this is said.
+        let reports_empty = |c: &Ctl| matches!(c.value_pattern_value(), Ok(Some(v)) if v.is_empty());
+        let mut lost = !is_pw && val.is_empty() && !text.is_empty() && !enter && reports_empty(&c2);
+        if lost {
+            sleep(0.3);
+            val = control_value_info(&c2, 300, true).0;
+            lost = val.is_empty() && reports_empty(&c2);
+        }
         if is_pw {
             val_note = "; value now: \"[password]\"".to_string();
         } else if !val.is_empty() {
@@ -1033,6 +1212,8 @@ pub fn t_type_element(a: &Args) -> Res<ToolOut> {
                 v_disp = format!("{}…", py::prefix(&v_disp, 200));
             }
             val_note = format!("; value now: \"{v_disp}\"");
+        } else if lost {
+            val_note = "; value now: \"\" (still empty: the text did not arrive)".to_string();
         } else if c2.type_name().unwrap_or("") == "EditControl" {
             val_note = "; value now: \"\"".to_string();
         }
@@ -1060,15 +1241,16 @@ pub fn t_click_elements(a: &Args) -> Res<ToolOut> {
     }
     // Validate the whole plan before its first action. call_tool holds LOCK so
     // another client cannot replace the remembered elements in the middle of this sequence.
-    let mut plan: Vec<(i64, UiInfo)> = Vec::new();
+    let mut read = None;
+    let mut plan: Vec<(Option<i64>, UiInfo)> = Vec::new();
     for name in &names {
-        plan.push(ui_info(None, Some(&json!(name)), Some(window_id))?);
+        plan.push(ui_info(None, Some(&json!(name)), Some(window_id), &[], &mut read)?);
     }
     validate(&plan[0].1)?;
     let mut result = String::new();
-    let mut tree: Option<Tree> = None;
-    for (index, (id, _)) in plan.iter().enumerate() {
-        match click_element(Some(&json!(id)), None, &json!("left"), &json!(1), Some(window_id), false, tree.take()) {
+    let mut tree: Option<Tree> = read.and_then(|r| r.tree);
+    for (index, (id, info)) in plan.iter().enumerate() {
+        match click_element(*id, info, &json!("left"), &json!(1), false, tree.take()) {
             Ok((text, after)) => {
                 result = text;
                 tree = after;
@@ -1419,15 +1601,354 @@ pub fn t_wait_for(a: &Args) -> Res<ToolOut> {
     }
 }
 
+/// A first look at a window in one call: its controls (ids for click_element)
+/// and visible text, from the page alone in a browser so the browser's own
+/// buttons do not hide a page with none. With fewer than 3 controls the window
+/// is read with OCR as well (marks for click_text), and when that finds fewer
+/// than 2 texts either, a screenshot of the window comes back too.
+pub fn t_inspect_window(a: &Args) -> Res<ToolOut> {
+    state::with(|s| s.ui.clear());
+    let ctx = uia::ctx()?;
+    let (target, hwnd, title) = resolve_ui_target(&ctx, a.get("window"), a.get("window_id"))?;
+    let process_id = win::window_process_id(hwnd);
+    let filter = a.or("filter", Value::Null);
+    let f = py::truthy(&filter).then(|| py::py_str(&filter).to_lowercase());
+    let limit = py::int(&a.or("max", json!(80)))?.clamp(1, 300) as usize;
+    let include_offscreen = a.truthy("include_offscreen", false);
+
+    let (content_root, page_url, content_tree) = find_content_root(&ctx, &target);
+    let has_doc = page_url.is_some() || content_root.type_name().ok() == Some("DocumentControl");
+
+    let scan_nodes = |nodes: &Tree, cap: usize| -> (Vec<Item>, Vec<String>) {
+        let mut items: Vec<Item> = Vec::new();
+        let mut texts: Vec<String> = Vec::new();
+        let mut idx = 0i64;
+        for (c, _) in nodes.iter().take(UI_WALK_LIMIT) {
+            let Some(ct) = c.type_name().ok() else { continue };
+            let offscreen = c.is_offscreen().unwrap_or(false);
+            if !include_offscreen && offscreen {
+                continue;
+            }
+            if ct == "TextControl" {
+                if texts.len() < 24 {
+                    if let Ok(raw) = c.name() {
+                        let t = py::clean_one_line(&raw);
+                        if !t.is_empty() && !is_icon_glyphs(&t) && !texts.contains(&t) {
+                            texts.push(if py::len(&t) > 100 { format!("{}…", py::prefix(&t, 100)) } else { t });
+                        }
+                    }
+                }
+                continue;
+            }
+            if !CLICKABLE.contains(&ct) {
+                continue;
+            }
+            let name = c.name().map(|n| py::clean_one_line(&n)).unwrap_or_default();
+            if name.is_empty() && ct != "EditControl" && ct != "ComboBoxControl" {
+                continue;
+            }
+            let is_value = VALUE_CONTROLS.contains(&ct);
+            let (mut val, mut is_pw, mut val_loaded) = (String::new(), false, false);
+            if let Some(f) = &f {
+                if !name.to_lowercase().contains(f.as_str()) {
+                    if !is_value {
+                        continue;
+                    }
+                    (val, is_pw) = control_value_info(c, 300, ct == "EditControl");
+                    val_loaded = true;
+                    if is_pw || !val.to_lowercase().contains(f.as_str()) {
+                        continue;
+                    }
+                }
+            }
+            let Ok(r) = c.rect() else { continue };
+            if !offscreen && (r.width() <= 0 || r.height() <= 0) {
+                continue;
+            }
+            if !val_loaded && is_value {
+                (val, is_pw) = control_value_info(c, 300, ct == "EditControl");
+            }
+            if name.is_empty() && ct == "ComboBoxControl" && val.is_empty() && !is_pw {
+                continue;
+            }
+            let mut flags: Vec<&'static str> = Vec::new();
+            if ct == "CheckBoxControl" {
+                let st = toggle_state(c);
+                if !st.is_empty() {
+                    flags.push(st);
+                }
+            } else if (ct == "RadioButtonControl" || ct == "TabItemControl") && is_selected(c) {
+                flags.push("selected");
+            }
+            if !c.is_enabled().unwrap_or(true) {
+                flags.push("disabled");
+            }
+            if offscreen {
+                flags.push("offscreen");
+            }
+            idx += 1;
+            if items.len() < cap {
+                let (x, y) = if r.width() > 0 && r.height() > 0 { (r.xcenter(), r.ycenter()) } else { (0, 0) };
+                items.push(Item { idx, ct, name, val, is_pw, flags, offscreen, x, y });
+            }
+        }
+        (items, texts)
+    };
+
+    let active_tree = if !content_tree.is_empty() {
+        content_tree
+    } else {
+        ctx.snapshot(&content_root, false, UI_WALK_DEPTH).unwrap_or_default()
+    };
+    let (items, texts) = scan_nodes(&active_tree, limit);
+    let content_interactive = items.iter().filter(|it| it.ct != "DocumentControl").count();
+
+    state::with(|s| {
+        s.ui = items
+            .iter()
+            .map(|it| {
+                let info = UiInfo {
+                    hwnd,
+                    title: title.clone(),
+                    pid: process_id,
+                    ctype: it.ct.to_string(),
+                    name: it.name.clone(),
+                    x: it.x,
+                    y: it.y,
+                };
+                (it.idx, info)
+            })
+            .collect();
+    });
+
+    let url_part = page_url.as_ref().map(|u| format!(" url={u}")).unwrap_or_default();
+    let focus_note = focused_control_summary(&ctx, hwnd).map(|f| format!("\nFocused: {f}")).unwrap_or_default();
+    let mut sections: Vec<String> = Vec::new();
+    sections.push(format!(
+        "Inspect window \"{}\" window_id={hwnd}{url_part} (scope={}, {} interactive control(s)):{focus_note}",
+        py::prefix(&title, 60),
+        if has_doc { "document" } else { "window" },
+        content_interactive
+    ));
+
+    if !items.is_empty() {
+        let mut lines: Vec<String> = Vec::new();
+        for it in &items {
+            let ct_short = it.ct.replace("Control", "");
+            let disp_name = if py::len(&it.name) > 90 { format!("{}…", py::prefix(&it.name, 90)) } else { it.name.clone() };
+            let mut parts = vec![format!("[{}] {} \"{}\"", it.idx, ct_short, disp_name)];
+            if it.is_pw {
+                parts.push("value=\"[password]\"".to_string());
+            } else if !it.val.is_empty() {
+                let v_disp = show_value(&it.val);
+                parts.push(if py::len(&v_disp) > 200 {
+                    format!("value=\"{}…\"", py::prefix(&v_disp, 200))
+                } else {
+                    format!("value=\"{v_disp}\"")
+                });
+            } else if it.ct == "EditControl" {
+                parts.push("value=\"\"".to_string());
+            }
+            if !it.flags.is_empty() {
+                parts.push(it.flags.iter().map(|fl| format!("[{fl}]")).collect::<Vec<_>>().join(" "));
+            }
+            lines.push(parts.join(" "));
+        }
+        sections.push(lines.join("\n"));
+    }
+    if !texts.is_empty() {
+        sections.push(format!("Visible text: {}", texts.join(" | ")));
+    }
+
+    if content_interactive >= 3 {
+        return Ok(sections.join("\n").into());
+    }
+
+    // Fewer than 3 interactive controls in the content area: auto-fallback to native text-only OCR.
+    let wid_val = json!(hwnd as i64);
+    match crate::ocr_tools::run_ocr_scan(None, Some(&wid_val), &filter, false, &json!(120)) {
+        Ok((ocr_out, ocr_count)) => {
+            sections.push(format!("[UIA interactive < 3 -> auto OCR fallback]\n{}", ocr_out.text));
+            if ocr_count >= 2 || f.is_some() {
+                return Ok(sections.join("\n").into());
+            }
+        }
+        Err(e) => {
+            sections.push(format!("[UIA interactive < 3 -> OCR fallback error: {}]", e.py_str()));
+        }
+    }
+
+    // Pure canvas / game / graphic window (< 2 OCR text blocks): attach a crisp window-only screenshot.
+    let (note, shot) = crate::gui_tools::take_screenshot(true, None, None, None, Some(&wid_val))?;
+    sections.push(format!("[Canvas/low-text fallback -> attached window screenshot]\n{note}"));
+    Ok(ToolOut { text: sections.join("\n"), image: Some(shot) })
+}
+
+fn focused_control_summary(ctx: &Rc<Ctx>, hwnd: isize) -> Option<String> {
+    let c = ctx.focused_element().ok().flatten()?;
+    if hwnd != 0 && !control_belongs_to_hwnd(ctx, &c, Some(hwnd)) {
+        return None;
+    }
+    let ct = kind_of(c.type_name().ok()?);
+    let name = py::clean_one_line(&c.name().unwrap_or_default());
+    let (val, is_pw) = control_value_info(&c, 200, true);
+    let mut s = if name.is_empty() {
+        ct.to_string()
+    } else {
+        format!("{ct} \"{}\"", py::prefix(&name, 60))
+    };
+    if is_pw {
+        s.push_str(" value=\"[password]\"");
+    } else if !val.is_empty() {
+        let v = show_value(&val);
+        s.push_str(&format!(" value=\"{}\"", py::prefix(&v, 120)));
+    }
+    Some(s)
+}
+
+/// A window as it was before a keyboard or window action, so the result can
+/// be told in text instead of a screenshot.
+pub struct WindowWatch {
+    hwnd: isize,
+    sig: Option<u64>,
+    texts: Vec<String>,
+}
+
+/// The focused control's name and value, which typing changes without
+/// changing the window's controls.
+fn focus_signature(ctx: &Ctx) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    if let Ok(Some(c)) = ctx.focused_element() {
+        c.name().ok().hash(&mut h);
+        control_value_info(&c, 300, true).hash(&mut h);
+    }
+    h.finish()
+}
+
+/// Read `target` (else the window in front) before the action.
+pub fn watch_window(target: Option<isize>) -> WindowWatch {
+    let hwnd = target.filter(|h| *h != 0 && win::is_window(*h)).unwrap_or_else(win::foreground);
+    let mut watch = WindowWatch { hwnd, sig: None, texts: Vec::new() };
+    if hwnd == 0 {
+        return watch;
+    }
+    if let Ok(ctx) = uia::ctx() {
+        let tree = window_tree(&ctx, hwnd);
+        watch.sig = tree.as_ref().map(|t| tree_signature(t) ^ focus_signature(&ctx));
+        watch.texts = window_texts(&ctx, hwnd, 12, tree.as_ref()).unwrap_or_default();
+    }
+    watch
+}
+
+/// After the action: which window is in front (or `target`, when the action
+/// left the foreground alone), its focused control, its text and what changed.
+/// With fast waits this goes on once the window in front changed, or the
+/// window read differently and then the same twice in a row; at most what the
+/// fixed wait is. A window with no controls and no text at all (a game, an
+/// emulator, a canvas page) gets a screenshot of it instead.
+pub fn report_window(watch: &WindowWatch, target: Option<isize>) -> (String, Option<String>) {
+    let Ok(ctx) = uia::ctx() else { return (String::new(), None) };
+    let pick = || {
+        target
+            .filter(|h| *h != 0 && win::is_window(*h))
+            .or_else(|| Some(win::foreground()).filter(|h| *h != 0))
+            .unwrap_or(watch.hwnd)
+    };
+    let (hwnd, tree) = if fast_wait() {
+        let deadline = now() + 0.6;
+        let mut last: Option<(isize, u64)> = None;
+        loop {
+            let h = pick();
+            let tree = window_tree(&ctx, h);
+            let sig = tree.as_ref().map(|t| tree_signature(t) ^ focus_signature(&ctx));
+            let changed = h != watch.hwnd || sig != watch.sig;
+            let cur = sig.map(|s| (h, s));
+            if (changed && cur.is_some() && last == cur) || now() >= deadline || !win::is_window(h) {
+                break (h, tree);
+            }
+            last = cur;
+            sleep(0.04);
+        }
+    } else {
+        sleep(0.4);
+        let h = pick();
+        (h, window_tree(&ctx, h))
+    };
+    if hwnd == 0 || !win::is_window(hwnd) {
+        return (String::new(), None);
+    }
+    let title = py::clean_one_line(&win::window_text(hwnd));
+    let title = py::prefix(&title, 60);
+    let mut notes = vec![if hwnd != watch.hwnd {
+        format!("Window now: \"{title}\" (window_id={hwnd}; before: window_id={})", watch.hwnd)
+    } else {
+        format!("Window: \"{title}\" (window_id={hwnd})")
+    }];
+    if let Some(focus) = focused_control_summary(&ctx, hwnd) {
+        notes.push(format!("Focused: {focus}"));
+    }
+    let texts = window_texts(&ctx, hwnd, 12, tree.as_ref()).unwrap_or_default();
+    if !texts.is_empty() {
+        notes.push(format!("Window text now: {}", texts.join(" | ")));
+    }
+    if hwnd == watch.hwnd {
+        let diff = format_text_diff(&watch.texts, &texts, 6);
+        if !diff.is_empty() {
+            notes.push(format!("Window diff: {diff}"));
+        }
+    }
+    if texts.is_empty() && !has_controls(&ctx, hwnd) {
+        let id = json!(hwnd as i64);
+        if let Ok((note, shot)) = crate::gui_tools::take_screenshot(true, None, None, None, Some(&id)) {
+            notes.push(format!("The window shows no controls or text to read, so here is a screenshot of it.\n{note}"));
+            return (notes.join("\n"), Some(shot));
+        }
+    }
+    (notes.join("\n"), None)
+}
+
+/// Whether the window (in a browser, the page) has any visible control to act on.
+fn has_controls(ctx: &Rc<Ctx>, hwnd: isize) -> bool {
+    let Some(root) = ctx.control_from_handle(hwnd).ok().flatten() else { return false };
+    let (content, _, tree) = find_content_root(ctx, &root);
+    let tree = if tree.is_empty() { ctx.snapshot(&content, false, UI_WALK_DEPTH).unwrap_or_default() } else { tree };
+    tree.iter().take(UI_WALK_LIMIT).any(|(c, _)| {
+        c.type_name().is_ok_and(|ct| CLICKABLE.contains(&ct) && ct != "DocumentControl")
+            && !c.is_offscreen().unwrap_or(true)
+            && c.rect().is_ok_and(|r| r.width() > 0 && r.height() > 0)
+    })
+}
+
 pub const BATCH_GUI_TOOLS: &[&str] = &[
     "click_element", "type_element", "click_text", "click", "double_click", "right_click", "key", "type",
-    "scroll", "wait", "wait_for", "focus_window", "ui_elements", "ocr_window", "read_window",
+    "scroll", "wait", "wait_for", "focus_window", "inspect_window", "ui_elements", "ocr_window", "read_window",
 ];
 
-/// Run 1-16 validated GUI steps in one turn (with optional single focus-restore at the end).
+/// Run 1-16 validated GUI steps in one turn (with optional single focus-restore and screen-change interrupt).
 pub fn t_gui_batch(a: &Args) -> Res<ToolOut> {
     let window_id = a.opt("window_id");
     let restore_focus = a.truthy("restore_focus", false);
+    let stop_on_change = match a.opt("stop_on_change") {
+        Some(v) => {
+            let r = py::float(v)?;
+            if !(0.0..=1.0).contains(&r) {
+                return Err(Error::tool("stop_on_change must be between 0.0 and 1.0."));
+            }
+            (r > 0.0).then_some(r)
+        }
+        None => None,
+    };
+    let step_delay_s = match a.opt("step_delay_ms") {
+        Some(v) => {
+            let ms = py::int(v)?;
+            if !(0..=10_000).contains(&ms) {
+                return Err(Error::tool("step_delay_ms must be between 0 and 10000."));
+            }
+            ms as f64 / 1000.0
+        }
+        None => 0.0,
+    };
     let steps = match a.req("steps") {
         Value::Array(list) if (1..=16).contains(&list.len()) => list,
         _ => return Err(Error::tool("steps must be an array of 1-16 step objects.")),
@@ -1438,10 +1959,7 @@ pub fn t_gui_batch(a: &Args) -> Res<ToolOut> {
         let Value::Object(step) = step else {
             return Err(Error::tool(format!("Step {idx} must be a JSON object.")));
         };
-        let action = match step.get("action").filter(|v| py::truthy(v)) {
-            Some(v) => v.clone(),
-            None => step.get("tool").cloned().unwrap_or(Value::Null),
-        };
+        let action = tools::step_action(step);
         let def = action.as_str().filter(|n| BATCH_GUI_TOOLS.contains(n)).and_then(tools::find);
         let Some(def) = def else {
             let mut allowed: Vec<&str> = BATCH_GUI_TOOLS.to_vec();
@@ -1474,17 +1992,47 @@ pub fn t_gui_batch(a: &Args) -> Res<ToolOut> {
         plan.push((def, sargs));
     }
     let target_hwnd = opt_hwnd(a)?;
+    let sample_hwnd = target_hwnd.or_else(|| state::with(|s| s.shot_hwnd));
     let mut outputs: Vec<String> = Vec::new();
+    let mut interrupted: Option<(usize, usize, f64)> = None;
     with_restore_focus(restore_focus, target_hwnd, || {
         for (i, (def, sargs)) in plan.iter().enumerate() {
+            let has_next = i + 1 < plan.len();
+            let before_sample = (stop_on_change.is_some() && has_next)
+                .then(|| crate::gui_tools::capture_sample(sample_hwnd))
+                .flatten();
             match tools::invoke(def, sargs) {
                 Ok(out) => {
-                    let first_line = if out.text.is_empty() {
+                    if has_next && step_delay_s > 0.0 {
+                        state::sleep(step_delay_s);
+                    }
+                    let mut stop_now = None;
+                    if let (Some(thresh), Some(prev)) = (stop_on_change, before_sample.as_ref()) {
+                        if step_delay_s == 0.0 {
+                            state::sleep(0.04);
+                        }
+                        if let Some(after_rgb) = crate::gui_tools::recapture_like(prev) {
+                            let diff = crate::gui_tools::sample_diff_ratio(&prev.rgb, &after_rgb, 24);
+                            if diff >= thresh {
+                                stop_now = Some(diff);
+                            }
+                        }
+                    }
+                    // The last executed step's answer is given whole: it is what the
+                    // batch has to show for itself (or where a screen-change interrupt stopped).
+                    let is_final = !has_next || stop_now.is_some();
+                    let shown = if out.text.is_empty() {
                         "ok".to_string()
+                    } else if is_final {
+                        out.text.trim_end().to_string()
                     } else {
-                        py::splitlines(&out.text).first().copied().unwrap_or("").to_string()
+                        py::prefix(py::splitlines(&out.text).first().copied().unwrap_or(""), 180).to_string()
                     };
-                    outputs.push(format!("{}. {}: {}", i + 1, def.name, py::prefix(&first_line, 180)));
+                    outputs.push(format!("{}. {}: {shown}", i + 1, def.name));
+                    if let Some(diff) = stop_now {
+                        interrupted = Some((i + 1, plan.len(), diff));
+                        break;
+                    }
                 }
                 Err(exc) => {
                     return Err(Error::tool(format!(
@@ -1501,6 +2049,14 @@ pub fn t_gui_batch(a: &Args) -> Res<ToolOut> {
         Ok(())
     })?;
     let suffix = if restore_focus { " (restored previous window)" } else { "" };
+    if let Some((done, total, diff)) = interrupted {
+        return Ok(format!(
+            "Interrupted after {done}/{total} step(s) [interrupted_on_change={:.3}]{suffix}:\n{}",
+            diff,
+            outputs.join("\n")
+        )
+        .into());
+    }
     Ok(format!("Completed {} step(s){suffix}:\n{}", plan.len(), outputs.join("\n")).into())
 }
 
@@ -1540,31 +2096,138 @@ mod tests {
             s.ui.insert(4, info(12, "ButtonControl", "Seven"));
             s.ui.insert(5, info(12, "ButtonControl", "Clear entry"));
         });
+        // What a read of window 12 finds now: the list above is older and
+        // lacks "Nine", "Clear" and the second "Equals".
+        let window = || {
+            Some(WindowRead {
+                hwnd: 12,
+                title: "Calculator".into(),
+                pid: 30,
+                seen: vec![
+                    seen("ButtonControl", "Seven"),
+                    seen("ButtonControl", "Nine"),
+                    seen("ButtonControl", "Clear entry"),
+                    seen("ButtonControl", "Open history"),
+                    seen("MenuItemControl", "Open history"),
+                ],
+                tree: None,
+            })
+        };
+        let by_name = |name: &str, window_id: Option<i64>, read: &mut Option<WindowRead>| {
+            ui_info(None, Some(&json!(name)), window_id.map(|w| json!(w)).as_ref(), &[], read)
+        };
         // a TextControl with the same text does not shadow the button
-        assert_eq!(ui_info(None, Some(&json!("Equals")), None).unwrap().0, 2);
-        // a substring is enough when nothing matches exactly
-        assert_eq!(ui_info(None, Some(&json!("Clear")), None).unwrap().0, 5);
+        assert_eq!(by_name("Equals", None, &mut None).unwrap().0, Some(2));
+        // a listed name is used as listed, whatever the window_id repeats
+        assert_eq!(by_name("Equals", Some(12), &mut None).unwrap().0, Some(2));
         // duplicate exact names need the id
-        let err = ui_info(None, Some(&json!("Seven")), None).unwrap_err();
         assert_eq!(
-            err,
+            by_name("Seven", None, &mut None).unwrap_err(),
             Error::tool("\"Seven\" matches several elements: [1]Seven, [4]Seven. Use a fuller name or the id.")
         );
+        // a name the list lacks is found in the listed window itself, and has no number
+        let (id, found) = by_name("Nine", None, &mut window()).unwrap();
+        assert_eq!((id, found.hwnd, found.name.as_str(), found.ctype.as_str()), (None, 12, "Nine", "ButtonControl"));
+        assert_eq!((found.title.as_str(), found.pid, found.x, found.y), ("Calculator", 30, 40, 50));
+        // part of a listed name is enough when neither the list nor the window has the whole one
+        assert_eq!(by_name("Clear", None, &mut window()).unwrap().0, Some(5));
+        // several controls with the name in the window: nothing is picked
         assert_eq!(
-            ui_info(None, Some(&json!("Nine")), None).unwrap_err(),
-            Error::tool("No element named \"Nine\" in the last ui_elements result.")
+            by_name("Open history", None, &mut window()).unwrap_err(),
+            Error::tool(
+                "\"Open history\" names several elements in window \"Calculator\" (window_id=12): Button \"Open history\", \
+                 MenuItem \"Open history\". Nothing was clicked; run ui_elements {window_id, filter} and use the id."
+            )
         );
-        // the element must belong to the pinned window
+        // a name nothing has: the answer says what the window does have
         assert_eq!(
-            ui_info(Some(&json!(1)), None, Some(&json!(99))).unwrap_err(),
+            by_name("Divide", None, &mut window()).unwrap_err(),
+            Error::tool(
+                "No element named \"Divide\" in window \"Calculator\" (window_id=12). Nothing was clicked. It has: \
+                 Button \"Seven\", Button \"Nine\", Button \"Clear entry\", Button \"Open history\", MenuItem \"Open history\". \
+                 Use one of these names in full, or run ui_elements for the whole list."
+            )
+        );
+        // another window than the listed one: the list is left out, only that window counts
+        let mut other = window().map(|r| WindowRead { hwnd: 99, ..r });
+        assert_eq!(by_name("Nine", Some(99), &mut other).unwrap().1.hwnd, 99);
+        let err = by_name("Equals", Some(99), &mut other).unwrap_err().py_str();
+        assert!(err.starts_with("No element named \"Equals\" in window \"Calculator\" (window_id=99)."), "{err}");
+        // typing prefers the box to the button of the same name
+        state::with(|s| s.ui.insert(6, info(12, "EditControl", "Seven")));
+        let typed = ui_info(None, Some(&json!("Seven")), None, VALUE_CONTROLS, &mut None).unwrap();
+        assert_eq!(typed.0, Some(6));
+        // the element must belong to the pinned window
+        let by_id = |id: Value, window_id: Option<i64>| {
+            ui_info(Some(&id), None, window_id.map(|w| json!(w)).as_ref(), &[], &mut None)
+        };
+        assert_eq!(
+            by_id(json!(1), Some(99)).unwrap_err(),
             Error::tool("The element is not in the given window_id; run ui_elements again.")
         );
-        assert_eq!(ui_info(Some(&json!("2")), None, Some(&json!(12))).unwrap().0, 2);
-        assert_eq!(ui_info(None, None, None).unwrap_err(), Error::tool("Provide id or name"));
-        assert_eq!(
-            ui_info(Some(&json!(77)), None, None).unwrap_err(),
-            Error::tool("No element with id 77; run ui_elements first.")
-        );
+        assert_eq!(by_id(json!("2"), Some(12)).unwrap().0, Some(2));
+        assert_eq!(ui_info(None, None, None, &[], &mut None).unwrap_err(), Error::tool("Provide id or name"));
+        assert_eq!(by_id(json!(77), None).unwrap_err(), Error::tool("No element with id 77; run ui_elements first."));
+        // no list and no window_id: there is nowhere to look
         state::with(|s| s.ui.clear());
+        assert_eq!(
+            by_name("Nine", None, &mut None).unwrap_err(),
+            Error::tool(
+                "No element named \"Nine\": pass window_id to look for it in that window, or run ui_elements first."
+            )
+        );
+    }
+
+    fn seen(ctype: &'static str, name: &str) -> Seen {
+        Seen { ctype, name: name.into(), offscreen: false, enabled: true, x: 40, y: 50 }
+    }
+
+    #[test]
+    fn a_name_picks_one_control_from_a_window_read() {
+        let hidden = |s: Seen| Seen { offscreen: true, ..s };
+        let greyed = |s: Seen| Seen { enabled: false, ..s };
+        let list = vec![
+            seen("ButtonControl", "Save"),
+            seen("ButtonControl", "Save as…"),
+            hidden(seen("MenuItemControl", "Save")),
+            seen("ButtonControl", "Search"),
+            seen("EditControl", "Search"),
+            greyed(seen("ButtonControl", "Next")),
+            Seen { x: 7, ..seen("ButtonControl", "Next") },
+            hidden(seen("ListItemControl", "Row 90")),
+            seen("TabItemControl", "Home"),
+            seen("HyperlinkControl", "Home"),
+        ];
+        let pick = |name: &str, prefer: &[&str]| pick_seen(&list, name, prefer).map(|s| (s.ctype, s.name.as_str(), s.x));
+        // the one on screen, not the copy that is scrolled away or folded up
+        assert_eq!(pick("Save", &[]), Ok(("ButtonControl", "Save", 40)));
+        // letter case and line breaks aside, the whole name has to match
+        assert_eq!(pick("save AS…", &[]), Ok(("ButtonControl", "Save as…", 40)));
+        assert_eq!(pick("Save\nas…", &[]), Ok(("ButtonControl", "Save as…", 40)));
+        // the one that can be pressed
+        assert_eq!(pick("Next", &[]), Ok(("ButtonControl", "Next", 7)));
+        // scrolled away is still found when it is the only one
+        assert_eq!(pick("Row 90", &[]), Ok(("ListItemControl", "Row 90", 40)));
+        // typing prefers the box; a click has no way to choose
+        assert_eq!(pick("Search", VALUE_CONTROLS), Ok(("EditControl", "Search", 40)));
+        assert_eq!(
+            pick("Search", &[]),
+            Err(Miss::Several(vec!["Button \"Search\"".into(), "Edit \"Search\"".into()]))
+        );
+        assert_eq!(
+            pick("Home", VALUE_CONTROLS),
+            Err(Miss::Several(vec!["TabItem \"Home\"".into(), "Hyperlink \"Home\"".into()]))
+        );
+        // part of a name is never taken for it: the names that hold it are offered first
+        let Err(Miss::Absent(offer)) = pick("Sav", &[]) else { panic!("part of a name was accepted") };
+        assert_eq!(&offer[..3], ["Button \"Save\"", "Button \"Save as…\"", "MenuItem \"Save\""]);
+        // nothing close: what is on screen, each once, a dozen at most
+        let Err(Miss::Absent(offer)) = pick("Print", &[]) else { panic!("an absent name was found") };
+        assert_eq!(offer.len(), 7, "{offer:?}");
+        assert!(!offer.contains(&"ListItem \"Row 90\"".to_string()), "{offer:?}");
+        let many: Vec<Seen> = (0..40).map(|i| seen("ButtonControl", &format!("B{i}"))).collect();
+        assert_eq!(pick_seen(&many, "Print", &[]), Err(Miss::Absent((0..12).map(|i| format!("Button \"B{i}\"")).collect())));
+        assert_eq!(pick_seen(&[], "Print", &[]), Err(Miss::Absent(Vec::new())));
+        assert!(pick_seen(&list, "", &[]).is_err());
     }
 }

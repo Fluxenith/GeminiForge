@@ -133,6 +133,67 @@ extern "system" {
     pub fn LoadCursorW(inst: isize, name: *const u16) -> isize;
     pub fn UpdateWindow(hwnd: HWND) -> BOOL;
     pub fn AdjustWindowRectEx(rect: *mut RECT, style: u32, menu: BOOL, ex: u32) -> BOOL;
+    pub fn SendInput(count: u32, inputs: *const INPUT, size: i32) -> u32;
+    pub fn GetGUIThreadInfo(thread: u32, info: *mut GUITHREADINFO) -> BOOL;
+    pub fn GetKeyboardLayout(thread: u32) -> isize;
+    pub fn SendMessageTimeoutW(
+        hwnd: HWND, msg: u32, wparam: usize, lparam: isize, flags: u32, timeout: u32, result: *mut usize,
+    ) -> isize;
+}
+
+#[link(name = "imm32")]
+extern "system" {
+    pub fn ImmGetDefaultIMEWnd(hwnd: HWND) -> HWND;
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct MOUSEINPUT {
+    pub dx: i32,
+    pub dy: i32,
+    pub mouseData: u32,
+    pub dwFlags: u32,
+    pub time: u32,
+    pub dwExtraInfo: usize,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct KEYBDINPUT {
+    pub wVk: u16,
+    pub wScan: u16,
+    pub dwFlags: u32,
+    pub time: u32,
+    pub dwExtraInfo: usize,
+}
+
+/// The mouse member is the largest: it gives INPUT the size Windows checks for.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union INPUT_UNION {
+    pub mi: MOUSEINPUT,
+    pub ki: KEYBDINPUT,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct INPUT {
+    pub kind: u32,
+    pub u: INPUT_UNION,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct GUITHREADINFO {
+    pub cbSize: u32,
+    pub flags: u32,
+    pub hwndActive: HWND,
+    pub hwndFocus: HWND,
+    pub hwndCapture: HWND,
+    pub hwndMenuOwner: HWND,
+    pub hwndMoveSize: HWND,
+    pub hwndCaret: HWND,
+    pub rcCaret: RECT,
 }
 
 pub type WNDPROC = unsafe extern "system" fn(HWND, u32, usize, isize) -> isize;

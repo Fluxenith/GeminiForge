@@ -2,6 +2,8 @@
 //! find_files, list_backups, restore_backup.
 
 use crate::backups;
+use crate::outline;
+use crate::proc_tools;
 #[cfg(windows)]
 use crate::ffi;
 use crate::py::{self, Error, Res};
@@ -440,6 +442,17 @@ pub fn t_read_file(a: &Args) -> Res<ToolOut> {
     let offset = py::int(&a.or("offset", json!(1)))?.max(1);
     let limit = py::int(&a.or("limit", json!(400)))?.clamp(1, 2000);
     let size = fs::metadata(&p)?.len();
+    let symbol = a.opt("symbol").filter(|v| py::truthy(v));
+    if symbol.is_some() || a.truthy("outline", false) {
+        if size > MAX_READ_BYTES.load(Ordering::Relaxed) {
+            return Err(Error::tool(format!(
+                "{} is too large ({} B) for outline and symbol. Read it in parts with offset and limit.",
+                show(&p),
+                py::commas(size)
+            )));
+        }
+        return read_symbols(&p, symbol, a.has("offset").then_some(offset), limit);
+    }
     if size > MAX_READ_BYTES.load(Ordering::Relaxed) {
         let (chunk, has_more) = stream_lines(&p, offset, limit)?;
         let refs: Vec<&str> = chunk.iter().map(|s| s.as_str()).collect();
@@ -468,6 +481,91 @@ pub fn t_read_file(a: &Args) -> Res<ToolOut> {
     Ok(format!("{} ({} lines)\n{}{}", show(&p), lines.len(), body, more).into())
 }
 
+/// A symbol's lines are cut here, so the whole reply stays under MAX_OUTPUT.
+const SYMBOL_CHARS: usize = 12_000;
+
+/// read_file with `outline` (the functions, classes and types of the file and
+/// their lines) or `symbol` (the lines of the ones with that name).
+fn read_symbols(p: &Path, symbol: Option<&Value>, offset: Option<i64>, limit: i64) -> Res<ToolOut> {
+    let text = read_text(p)?;
+    let lines = py::splitlines(&text);
+    let Some(list) = outline::symbols(p, &text) else {
+        return Err(Error::tool(format!(
+            "outline and symbol work for {} files. Read this one with offset and limit, or find the place with search.",
+            outline::KNOWN
+        )));
+    };
+    let Some(symbol) = symbol else {
+        if list.is_empty() {
+            return Ok(format!("{} ({} lines)\nNo functions, classes or types found. Read it with offset and limit.", show(p), lines.len()).into());
+        }
+        return Ok(format!(
+            "{} ({} lines, {} symbols: first and last line, declaration)\n{}\nRead one with symbol: \"name\".",
+            show(p),
+            lines.len(),
+            list.len(),
+            outline::render(&list, &lines, 400)
+        )
+        .into());
+    };
+    let query = py::py_str(symbol);
+    let found = outline::find(&list, &query);
+    let place = |i: usize| format!("{} {} (lines {}-{})", list[i].kind, outline::full_name(&list, i), list[i].start, list[i].end);
+    if found.is_empty() {
+        let mut names: Vec<&str> = Vec::new();
+        for s in &list {
+            if !names.contains(&s.name.as_str()) {
+                names.push(&s.name);
+            }
+        }
+        let last = query.rsplit([':', '.', '#']).next().unwrap_or(&query);
+        let hint = match py::suggest(&names, last) {
+            Some(near) => format!(" Did you mean {near}?"),
+            None => String::new(),
+        };
+        let more = if names.len() > 60 { format!(", ... ({} more)", names.len() - 60) } else { String::new() };
+        names.truncate(60);
+        return Err(Error::tool(format!(
+            "Nothing named {query} in {}.{hint} It has: {}{more}. outline: true lists them with their lines; search finds text that is not a declaration.",
+            show(p),
+            names.join(", ")
+        )));
+    }
+    if found.len() > 3 {
+        let all: Vec<String> = found.iter().take(30).map(|i| place(*i)).collect();
+        return Err(Error::tool(format!(
+            "{} things are named {query} in {}: {}. Say which with Parent::name, or read the lines with offset and limit.",
+            found.len(),
+            show(p),
+            all.join(", ")
+        )));
+    }
+    let mut left = SYMBOL_CHARS / found.len();
+    let mut parts: Vec<String> = Vec::new();
+    for i in found {
+        let s = &list[i];
+        // offset goes on with a symbol that did not fit in one reply
+        let from = offset.map(|o| o as usize).filter(|o| (s.start..=s.end).contains(o)).unwrap_or(s.start);
+        let mut to = s.end.min(from + limit as usize - 1).min(lines.len());
+        let mut used = 0;
+        for (k, line) in lines[from - 1..to].iter().enumerate() {
+            used += py::len(line) + 7;
+            if used > left && k > 0 {
+                to = from + k - 1;
+                break;
+            }
+        }
+        let more = if to < s.end {
+            format!("\n... ({} goes on to line {}; continue with offset={})", s.name, s.end, to + 1)
+        } else {
+            String::new()
+        };
+        parts.push(format!("{}: {}\n{}{more}", show(p), place(i), numbered(&lines[from - 1..to], from as i64)));
+        left = SYMBOL_CHARS / parts.len().max(1);
+    }
+    Ok(parts.join("\n\n").into())
+}
+
 pub fn t_write_file(a: &Args) -> Res<ToolOut> {
     let p = resolve(a.req("path"));
     let content = a.req("content");
@@ -477,18 +575,66 @@ pub fn t_write_file(a: &Args) -> Res<ToolOut> {
     if let Some(parent) = p.parent() {
         fs::create_dir_all(parent)?;
     }
-    let (_, note) = backups::snapshot(&p, "write_file")?;
+    check_verify(a)?;
+    let (id, note) = backups::snapshot(&p, "write_file")?;
     let Value::String(content) = content else {
         return Err(Error::type_err(format!("data must be str, not {}", py::type_name(content))));
     };
     fs::write(&p, content.as_bytes()).map_err(|e| py::os_error(&e, Some(&show(&p))))?;
-    Ok(format!(
+    let done = format!(
         "Wrote {} ({} characters, {} lines){}",
         show(&p),
         py::len(content),
         content.matches('\n').count() + 1,
         note
-    )
+    );
+    verified(a, done, &[(p, id)])
+}
+
+/// `verify` must be a command (text) when it is given: said before anything is written.
+fn check_verify(a: &Args) -> Res<()> {
+    match a.opt("verify") {
+        Some(v) if !v.is_string() => Err(Error::tool(format!("verify is a command to run (text), not {}.", py::type_name(v)))),
+        _ => Ok(()),
+    }
+}
+
+/// `verify` of write_file, edit_file and edit_files: once the files are
+/// written, the command runs in the current folder. When it fails, the files
+/// are put back as they were (unless `rollback_on_fail` is false), and the
+/// version that failed stays among the backups. `changed` is each file with
+/// the backup made before it was written.
+fn verified(a: &Args, done: String, changed: &[(PathBuf, String)]) -> Res<ToolOut> {
+    let Some(command) = a.opt("verify").filter(|v| py::truthy(v)) else {
+        return Ok(done.into());
+    };
+    let undo = |why: &str| -> String {
+        let mut said = vec![why.to_string()];
+        for (path, id) in changed.iter().rev() {
+            said.push(match backups::restore(id) {
+                Ok(text) => text,
+                Err(e) => format!("Could not put {} back (backup {id}): {}", show(path), e.http_message()),
+            });
+        }
+        said.join("\n")
+    };
+    let check = match proc_tools::check(command) {
+        Ok(check) => check,
+        Err(e) => return Err(Error::tool(undo(&format!("verify could not be run ({}), so the change was undone.", e.http_message())))),
+    };
+    let ids = || changed.iter().map(|(_, id)| id.as_str()).collect::<Vec<_>>().join(", ");
+    Ok(match check.passed {
+        Some(true) => format!("{done}\nverify passed.\n{}", check.text),
+        Some(false) if a.truthy("rollback_on_fail", true) => {
+            format!("{}\n{}", undo("verify FAILED, so the change was undone and the files are as they were before:"), check.text)
+        }
+        Some(false) => format!("{done}\nverify FAILED. The change was kept (rollback_on_fail is false); restore_backup {} undoes it.\n{}", ids(), check.text),
+        None => format!(
+            "{done}\nverify is still running, so the change is kept for now. If job_status shows it failed, undo the change with restore_backup {}.\n{}",
+            ids(),
+            check.text
+        ),
+    }
     .into())
 }
 
@@ -505,11 +651,13 @@ pub fn t_edit_file(a: &Args) -> Res<ToolOut> {
     if !py::truthy(old_v) {
         return Err(Error::tool("`old` must not be empty."));
     }
+    check_verify(a)?;
     let text = read_text(&p)?;
     let (text, count) = replace_in(&text, old_v, new_v, replace_all)?;
-    let (_, note) = backups::snapshot(&p, "edit_file")?;
+    let (id, note) = backups::snapshot(&p, "edit_file")?;
     fs::write(&p, text.as_bytes()).map_err(|e| py::os_error(&e, Some(&show(&p))))?;
-    Ok(format!("Edited {} ({count} replacement(s)){}", show(&p), note).into())
+    let done = format!("Edited {} ({count} replacement(s)){}", show(&p), note);
+    verified(a, done, &[(p, id)])
 }
 
 /// The replacement edit_file makes: `old` must be found exactly (a CRLF file
@@ -642,13 +790,16 @@ pub fn t_edit_files(a: &Args) -> Res<ToolOut> {
         files[at].1 = text;
         files[at].2 += n;
     }
+    check_verify(a)?;
     let mut done = Vec::new();
+    let mut changed: Vec<(PathBuf, String)> = Vec::new();
     for (p, text, n) in &files {
-        let (_, note) = backups::snapshot(p, "edit_files")?;
+        let (id, note) = backups::snapshot(p, "edit_files")?;
         fs::write(p, text.as_bytes()).map_err(|e| py::os_error(&e, Some(&show(p))))?;
         done.push(format!("Edited {} ({n} replacement(s)){note}", show(p)));
+        changed.push((p.clone(), id));
     }
-    Ok(done.join("\n").into())
+    verified(a, done.join("\n"), &changed)
 }
 
 pub fn t_list_backups(a: &Args) -> Res<ToolOut> {

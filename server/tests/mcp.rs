@@ -359,7 +359,7 @@ fn protocol_answers() {
     };
     let res = init("2025-06-18");
     assert_eq!(res["result"]["protocolVersion"], "2025-06-18");
-    assert_eq!(res["result"]["serverInfo"], json!({"name": "GeminiForge", "title": "GeminiForge", "version": "1.3.2"}));
+    assert_eq!(res["result"]["serverInfo"], json!({"name": "GeminiForge", "title": "GeminiForge", "version": "1.4.0"}));
     assert_eq!(
         res["result"]["capabilities"],
         json!({"prompts": {"listChanged": false}, "resources": {"listChanged": false, "subscribe": false}, "tools": {"listChanged": false}})
@@ -433,19 +433,20 @@ fn mcp_tool_schemas_for_ui_and_scroll_tools() {
     let token = access_token(&m);
     let listed = rpc(&call(&m, &token, "tools/list", Value::Null));
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 40);
-    let expected: [(&str, &[&str]); 11] = [
+    assert_eq!(tools.len(), 41);
+    let expected: [(&str, &[&str]); 12] = [
+        ("inspect_window", &["window", "window_id", "filter", "max", "include_offscreen"]),
         ("ui_elements", &["window", "filter", "max", "include_text", "window_id", "include_offscreen", "offset"]),
         ("read_window", &["window", "window_id", "include_offscreen", "offset", "max_chars"]),
         ("type_element", &["text", "id", "name", "window_id", "clear", "enter", "restore_focus", "screenshot"]),
         ("scroll", &["amount", "x", "y", "window_id", "percent", "screenshot"]),
         ("key", &["keys", "window_id", "restore_focus", "screenshot"]),
         ("type", &["text", "enter", "window_id", "restore_focus", "screenshot"]),
-        ("screenshot", &["grid", "monitor", "window", "window_id"]),
+        ("screenshot", &["grid", "monitor", "window", "window_id", "max_width"]),
         ("ocr_window", &["window", "window_id", "filter", "overlay", "max"]),
         ("click_text", &["text", "id", "window_id", "button", "clicks", "background", "cursor_jump", "restore_focus", "capture_id", "screenshot"]),
         ("wait_for", &["window", "window_id", "text", "element", "gone", "use_ocr", "timeout", "interval"]),
-        ("gui_batch", &["steps", "window_id", "restore_focus", "screenshot"]),
+        ("gui_batch", &["steps", "window_id", "restore_focus", "stop_on_change", "step_delay_ms", "settle_ms", "screenshot"]),
     ];
     let by_name = |name: &str| tools.iter().find(|t| t["name"] == name).unwrap();
     for (name, props) in expected {

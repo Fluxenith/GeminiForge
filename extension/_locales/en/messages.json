@@ -29,6 +29,12 @@
   "autoHint": {
     "message": "Prepend tool instructions to the first message in a new chat"
   },
+  "taskPrompt": {
+    "message": "Add tool instructions in Tasks mode too"
+  },
+  "taskPromptHint": {
+    "message": "Gemini's Tasks mode runs in Google's cloud and cannot see this computer. When on, a task's first message also gets the tool instructions, so Gemini can reach this computer through the local server. Needs \"Add tool instructions to new chats\" on as well."
+  },
   "notify": {
     "message": "Notify me when Gemini is done"
   },
@@ -122,6 +128,9 @@
   "sendRetry": {
     "message": "The message is still in the message field; pressed Send again ({n}/{max})"
   },
+  "sendWaiting": {
+    "message": "The message is still in the message field; Gemini may still be replying. Send will be pressed again from time to time, or press it yourself."
+  },
   "sendStuck": {
     "message": "The message was not sent and is still in the message field. Press Send to continue."
   },
@@ -132,7 +141,7 @@
     "message": "No response from Gemini for {s} seconds. Stopped it and asked again."
   },
   "stallNudge": {
-    "message": "[GeminiForge] Your last reply stalled and produced nothing. Continue from the latest results above."
+    "message": "[gf_tool] Your last reply stalled and produced nothing. Continue from the latest results above."
   },
   "stallGiveUp": {
     "message": "Gemini keeps stalling without a reply. Check the page, then send a message to continue."
@@ -146,8 +155,17 @@
   "replyResumed": {
     "message": "Gemini kept writing a reply that looked finished; watching it again"
   },
+  "appRedirectText": {
+    "message": "[gf_tool] Do not use external apps or connectors in this chat; it was turned down. Redo the step you were about to take as gf_tool JSON blocks in your reply, as before."
+  },
+  "appRedirectMax": {
+    "message": "Gemini keeps asking to use the GeminiForge app instead of writing tool blocks. Answer its card yourself, or tell it to use gf_tool blocks."
+  },
+  "appRedirect": {
+    "message": "Gemini asked to use the GeminiForge app instead of a tool block; turned it down and asked for a gf_tool block ({n}/{max})"
+  },
   "blankNudge": {
-    "message": "[GeminiForge] Your last reply was blank, with nothing in it. Continue from the latest results above."
+    "message": "[gf_tool] Your last reply was blank, with nothing in it. Continue from the latest results above."
   },
   "blankGiveUp": {
     "message": "Gemini kept sending blank replies. Check the page and send a message yourself to continue."
@@ -167,6 +185,18 @@
   "autoContinueHint": {
     "message": "When Gemini says a reply stopped at its per-turn tool call limit, wait 5 seconds and ask it to continue. After 10 in a row it stops and notifies you. Press Stop or start typing to cancel. It goes by the wording of Gemini's reply, so it can occasionally misfire. Each continue is a new message and counts toward your usage."
   },
+  "keepModel": {
+    "message": "Switch back when Gemini changes the model"
+  },
+  "keepModelHint": {
+    "message": "When the model you picked is too busy, Gemini answers with another one and leaves the model picker on it, so every later message goes to that model too. With this on, the picker is put back to your model and thinking level when the reply is over, and the log says so. A model you pick yourself is left alone. With this off, you are only told about the change."
+  },
+  "newChatModel": {
+    "message": "Start new chats on the model I picked"
+  },
+  "newChatModelHint": {
+    "message": "Gemini may start a new chat on another model than the one you last used. With this on, the model and thinking level you last picked yourself in the model picker are remembered for each account, and a new chat that shows another one is switched to them as soon as it opens, and the log says so. Pick another model in any chat to change what is remembered. Chats you open again and Gems are left alone."
+  },
   "autoContinueSoon": {
     "message": "Gemini hit its per-turn tool call limit. Continuing in {s}s (press Stop to cancel)"
   },
@@ -177,7 +207,25 @@
     "message": "Continued automatically {n} times in a row, so it stopped here. Reply yourself to keep going."
   },
   "autoContinueText": {
-    "message": "[GeminiForge] Your last reply stopped at the per-turn tool call limit. Continue from where you left off, and do not redo steps that are already done."
+    "message": "[Auto-continue] Your last reply stopped at the per-turn tool call limit. Continue from where you left off, and do not redo steps that are already done."
+  },
+  "modelChanged": {
+    "message": "Gemini changed the model from \"{from}\" to \"{to}\""
+  },
+  "modelRestoring": {
+    "message": "Switching the model back to \"{model}\"…"
+  },
+  "modelRestored": {
+    "message": "Model switched back to \"{model}\""
+  },
+  "modelRestoreFailed": {
+    "message": "Could not switch the model back to \"{model}\" (now \"{now}\"). Please pick it yourself in Gemini's model picker."
+  },
+  "modelNewChat": {
+    "message": "This new chat started on \"{from}\", not your \"{to}\""
+  },
+  "modelRemembered": {
+    "message": "Remembered \"{model}\" for new chats"
   },
   "stopped": {
     "message": "Stopped"
@@ -213,7 +261,7 @@
     "message": "Round {n} results sent. Waiting for Gemini…"
   },
   "result": {
-    "message": "[GeminiForge results]"
+    "message": "[gf_tool results]"
   },
   "uploading": {
     "message": "Uploading screenshot…"
@@ -228,7 +276,7 @@
     "message": "Screenshot upload failed: {detail}"
   },
   "next": {
-    "message": "Continue based on these results. When finished, summarize in plain text without further tool blocks."
+    "message": "Continue based on these results, with gf_tool JSON blocks as before (do not call any connected app). When finished, summarize in plain text without further tool blocks."
   },
   "noPrompt": {
     "message": "Could not load tool instructions."

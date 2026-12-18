@@ -9,7 +9,10 @@ set "EXE=%~dp0target\release\geminiforge-server.exe"
 if exist "%USERPROFILE%\.cargo\bin\cargo.exe" set "PATH=%USERPROFILE%\.cargo\bin;%PATH%"
 where cargo >nul 2>nul
 if errorlevel 1 (
-  echo %MSG_NO_CARGO%
+  echo %MSG_NO_EXE%
+  echo %MSG_GET_ZIP%
+  echo %MSG_ZIP_AV%
+  echo %MSG_OR_RUST%
   exit /b 1
 )
 echo %MSG_FIRST_RUN%
